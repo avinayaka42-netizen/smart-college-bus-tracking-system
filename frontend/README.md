@@ -1,16 +1,25 @@
-# React + Vite
+# Smart Bus Tracking frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The Vite + React app provides student, driver, and admin workspaces for campus bus tracking.
 
-Currently, two official plugins are available:
+## Run locally
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+Set `VITE_API_URL` in the frontend environment to the backend server origin, then run:
 
-## React Compiler
+```sh
+npm install
+npm run dev
+```
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+The API client uses this value as its Axios base URL and sends the saved bearer token with authenticated requests.
 
-## Expanding the ESLint configuration
+## Checks
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+```sh
+npm run lint
+npm run build
+```
+
+Students can view route tracking and a boarding QR pass. Drivers can manage assigned trips, location sharing, boarding, and delay alerts. Administrators can approve accounts and manage buses, routes, stops, trips, and announcements.
+
+Route selection during registration is optional because the current backend exposes the route list only to administrators; an administrator can assign a route later.

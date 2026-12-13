@@ -1,0 +1,374 @@
+import { useCallback, useEffect, useState } from 'react'
+import { toast } from 'react-toastify'
+import api, { getErrorMessage } from '../api'
+import DashboardLayout from '../components/DashboardLayout'
+
+const demoPosition = { latitude: 15.147, longitude: 76.9239 }
+
+function DriverDashboard({ user, onLogout }) {
+  const [trips, setTrips] = useState([])
+  const [selectedTripId, setSelectedTripId] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [sharing, setSharing] = useState(false)
+  const [gpsStatus, setGpsStatus] = useState('GPS sharing is off')
+  const [gpsPosition, setGpsPosition] = useState(null)
+  const [boardingMode, setBoardingMode] = useState('qr')
+  const [qrToken, setQrToken] = useState('')
+  const [studentId, setStudentId] = useState('')
+  const [stopId, setStopId] = useState('')
+  const [boardingBusy, setBoardingBusy] = useState(false)
+  const [delayMinutes, setDelayMinutes] = useState('')
+  const [delayReason, setDelayReason] = useState('')
+  const [delayBusy, setDelayBusy] = useState(false)
+
+  const refreshTrips = useCallback(async () => {
+    try {
+      const { data } = await api.get('/api/driver/trips')
+      setTrips(data.trips || [])
+      setSelectedTripId((current) => {
+        if (current && data.trips?.some((trip) => String(trip.id) === String(current))) {
+          return current
+        }
+        const preferred = data.trips?.find((trip) => trip.status === 'active')
+          || data.trips?.find((trip) => trip.status === 'scheduled')
+          || data.trips?.[0]
+        return preferred ? String(preferred.id) : ''
+      })
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not load your assigned trips.'))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    const timerId = window.setTimeout(refreshTrips, 0)
+    const intervalId = window.setInterval(refreshTrips, 15000)
+    return () => {
+      window.clearTimeout(timerId)
+      window.clearInterval(intervalId)
+    }
+  }, [refreshTrips])
+
+  const selectedTrip = trips.find((trip) => String(trip.id) === String(selectedTripId))
+  const activeTripId = selectedTrip?.id
+  const activeTripStatus = selectedTrip?.status
+
+  useEffect(() => {
+    if (!sharing || !activeTripId || activeTripStatus !== 'active' || !navigator.geolocation) {
+      return undefined
+    }
+
+    let lastSentAt = 0
+    const watchId = navigator.geolocation.watchPosition(
+      async (position) => {
+        if (Date.now() - lastSentAt < 5000) return
+        lastSentAt = Date.now()
+        const { latitude, longitude, speed } = position.coords
+        const speedKmph =
+          typeof speed === 'number' && Number.isFinite(speed)
+            ? Math.max(0, speed * 3.6)
+            : null
+        try {
+          await api.post(`/api/driver/trips/${activeTripId}/location`, {
+            latitude,
+            longitude,
+            speed_kmph: speedKmph,
+          })
+          setGpsPosition({ latitude, longitude, isDemo: false })
+          setGpsStatus(`Last location sent at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`)
+        } catch (error) {
+          setGpsStatus(getErrorMessage(error, 'Location upload failed'))
+        }
+      },
+      (error) => {
+        setGpsStatus(error.message || 'Could not access device location')
+        setSharing(false)
+        toast.error(error.message || 'Could not access device location.')
+      },
+      { enableHighAccuracy: true, maximumAge: 2000, timeout: 15000 },
+    )
+
+    return () => navigator.geolocation.clearWatch(watchId)
+  }, [activeTripId, activeTripStatus, sharing])
+
+  function toggleGpsSharing() {
+    if (!sharing) {
+      if (!canOperate || !navigator.geolocation) {
+        const message = !navigator.geolocation
+          ? 'This browser does not support geolocation.'
+          : 'Start an active trip before sharing GPS.'
+        setGpsStatus(message)
+        toast.error(message)
+        return
+      }
+      setGpsStatus('Waiting for a GPS fix…')
+      setSharing(true)
+      return
+    }
+    setSharing(false)
+  }
+
+  async function changeTripStatus(action) {
+    if (!selectedTrip) return
+    try {
+      await api.post(`/api/driver/trips/${selectedTrip.id}/${action}`)
+      toast.success(action === 'start' ? 'Trip started. Safe travels!' : 'Trip marked as complete.')
+      setSharing(false)
+      await refreshTrips()
+    } catch (error) {
+      toast.error(getErrorMessage(error, `Could not ${action} this trip.`))
+    }
+  }
+
+  async function sendDemoPing() {
+    if (!selectedTrip) return
+    try {
+      await api.post(`/api/driver/trips/${selectedTrip.id}/location`, {
+        ...demoPosition,
+        speed_kmph: 0,
+      })
+      setGpsPosition({ ...demoPosition, isDemo: true })
+      setGpsStatus('Demo location sent · Ballari test point')
+      toast.success('Demo GPS ping sent.')
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not send demo GPS ping.'))
+    }
+  }
+
+  async function recordBoarding(event) {
+    event.preventDefault()
+    if (!selectedTrip) return
+    setBoardingBusy(true)
+    try {
+      const payload =
+        boardingMode === 'qr'
+          ? { qrToken: qrToken.trim() }
+          : { studentId: Number(studentId), stopId: Number(stopId) }
+      const { data } = await api.post(
+        `/api/driver/trips/${selectedTrip.id}/board`,
+        payload,
+      )
+      toast.success(`Boarding recorded at ${new Date(data.boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`)
+      setQrToken('')
+      setStudentId('')
+      setStopId('')
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not record boarding.'))
+    } finally {
+      setBoardingBusy(false)
+    }
+  }
+
+  async function submitDelay(event) {
+    event.preventDefault()
+    if (!selectedTrip) return
+    setDelayBusy(true)
+    try {
+      const { data } = await api.post(`/api/driver/trips/${selectedTrip.id}/delay`, {
+        delayMinutes: Number(delayMinutes),
+        reason: delayReason.trim(),
+      })
+      toast.success(`Delay alert sent · ${data.delay_minutes} minutes`)
+      setDelayMinutes('')
+      setDelayReason('')
+      await refreshTrips()
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not send delay alert.'))
+    } finally {
+      setDelayBusy(false)
+    }
+  }
+
+  const canOperate = selectedTrip?.status === 'active'
+
+  return (
+    <DashboardLayout user={user} onLogout={onLogout}>
+      <section className="welcome-row">
+        <div>
+          <span className="eyebrow">DRIVER OPERATIONS</span>
+          <h1>Ready for the road, {user.name?.split(' ')[0] || 'driver'}?</h1>
+          <p>Manage your assigned trips and keep passengers in the loop.</p>
+        </div>
+        <span className="driver-live-pill"><span /> Driver console</span>
+      </section>
+
+      <section className="driver-trip-layout">
+        <article className="panel trip-list-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">YOUR SCHEDULE</span><h2>Assigned trips</h2></div>
+            <button className="button button--quiet refresh-button" onClick={refreshTrips} type="button">↻ Refresh</button>
+          </div>
+          {loading ? (
+            <div className="loading-row"><span className="spinner" /> Loading trips…</div>
+          ) : trips.length === 0 ? (
+            <div className="empty-state">
+              <span className="empty-icon">▤</span>
+              <p>No trips have been assigned to you yet.</p>
+            </div>
+          ) : (
+            <div className="driver-trip-list">
+              {trips.map((trip) => (
+                <button
+                  className={`driver-trip-card ${String(trip.id) === String(selectedTripId) ? 'is-selected' : ''}`}
+                  key={trip.id}
+                  onClick={() => {
+                    if (trip.status !== 'active') setSharing(false)
+                    setSelectedTripId(String(trip.id))
+                  }}
+                  type="button"
+                >
+                  <span className="trip-card-icon">▣</span>
+                  <span className="trip-card-copy">
+                    <strong>{trip.route_name}</strong>
+                    <small>{trip.bus_number} <span>·</span> Trip #{trip.id}</small>
+                  </span>
+                  <span className={`trip-status trip-status--${trip.status}`}>{trip.status}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </article>
+
+        <article className="panel trip-control-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">TRIP CONTROL</span><h2>{selectedTrip?.route_name || 'Select a trip'}</h2></div>
+            {selectedTrip && <span className={`trip-status trip-status--${selectedTrip.status}`}>{selectedTrip.status}</span>}
+          </div>
+          {selectedTrip ? (
+            <>
+              <div className="trip-detail-strip">
+                <div><span className="summary-label">BUS</span><strong>{selectedTrip.bus_number}</strong></div>
+                <div><span className="summary-label">TRIP ID</span><strong>#{selectedTrip.id}</strong></div>
+                <div><span className="summary-label">DELAY</span><strong>{selectedTrip.delay_minutes || 0} min</strong></div>
+              </div>
+              <div className="trip-action-row">
+                <button
+                  className="button button--primary"
+                  disabled={selectedTrip.status !== 'scheduled'}
+                  onClick={() => changeTripStatus('start')}
+                  type="button"
+                >
+                  <span>▶</span> Start Trip
+                </button>
+                <button
+                  className="button button--outline"
+                  disabled={selectedTrip.status !== 'active'}
+                  onClick={() => changeTripStatus('complete')}
+                  type="button"
+                >
+                  ✓ Complete Trip
+                </button>
+              </div>
+              {selectedTrip.started_at && <p className="trip-time-note">Started {new Date(selectedTrip.started_at).toLocaleString()}</p>}
+            </>
+          ) : (
+            <div className="empty-state empty-state--small"><p>Select a trip to see its controls.</p></div>
+          )}
+        </article>
+      </section>
+
+      <section className="driver-tools-grid">
+        <article className="panel driver-tool-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">LIVE LOCATION</span><h2>GPS sharing</h2></div>
+            <span className={`sharing-indicator ${sharing ? 'is-sharing' : ''}`}><i />{sharing ? 'Sharing' : 'Paused'}</span>
+          </div>
+          <p className="panel-intro">Share your position while the trip is active so students can follow along.</p>
+          <div className="gps-status-box">
+            <span className="gps-pulse">{sharing ? '⌖' : '◎'}</span>
+            <div>
+              <strong>{sharing ? 'GPS is on' : 'GPS is off'}</strong>
+              <small>{gpsStatus}</small>
+              {gpsPosition && <small>{gpsPosition.latitude.toFixed(5)}, {gpsPosition.longitude.toFixed(5)}{gpsPosition.isDemo ? ' · Demo' : ''}</small>}
+            </div>
+          </div>
+          <div className="gps-action-row">
+            <button
+              className={`button ${sharing ? 'button--danger' : 'button--primary'}`}
+              disabled={!canOperate && !sharing}
+              onClick={toggleGpsSharing}
+              type="button"
+            >
+              {sharing ? 'Stop sharing' : 'Start live sharing'}
+            </button>
+            <button
+              className="button button--outline"
+              disabled={!canOperate}
+              onClick={sendDemoPing}
+              type="button"
+            >
+              Send Demo GPS Ping
+            </button>
+          </div>
+          {!canOperate && <p className="field-hint">Start an assigned trip to enable GPS sharing.</p>}
+        </article>
+
+        <article className="panel driver-tool-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">PASSENGER CHECK-IN</span><h2>Record boarding</h2></div>
+            <span className="tool-icon tool-icon--green">✓</span>
+          </div>
+          <div className="segmented-control" role="tablist" aria-label="Boarding method">
+            <button className={boardingMode === 'qr' ? 'active' : ''} onClick={() => setBoardingMode('qr')} role="tab" type="button">Scan / paste QR</button>
+            <button className={boardingMode === 'manual' ? 'active' : ''} onClick={() => setBoardingMode('manual')} role="tab" type="button">Manual entry</button>
+          </div>
+          <form className="tool-form" onSubmit={recordBoarding}>
+            {boardingMode === 'qr' ? (
+              <label className="field">
+                <span>Student boarding token</span>
+                <textarea
+                  onChange={(event) => setQrToken(event.target.value)}
+                  placeholder="Paste the token from the student’s QR code"
+                  required
+                  rows="3"
+                  value={qrToken}
+                />
+              </label>
+            ) : (
+              <div className="field-row">
+                <label className="field">
+                  <span>Student ID</span>
+                  <input min="1" onChange={(event) => setStudentId(event.target.value)} placeholder="e.g. 104" required type="number" value={studentId} />
+                </label>
+                <label className="field">
+                  <span>Stop ID</span>
+                  <input min="1" onChange={(event) => setStopId(event.target.value)} placeholder="e.g. 2" required type="number" value={stopId} />
+                </label>
+              </div>
+            )}
+            <button className="button button--primary button--wide" disabled={!canOperate || boardingBusy} type="submit">
+              {boardingBusy ? 'Recording…' : 'Confirm boarding'}
+            </button>
+          </form>
+          {!canOperate && <p className="field-hint">Boarding can be recorded once a trip is active.</p>}
+        </article>
+
+        <article className="panel driver-tool-panel delay-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">KEEP EVERYONE INFORMED</span><h2>Send a delay alert</h2></div>
+            <span className="tool-icon tool-icon--orange">◷</span>
+          </div>
+          <p className="panel-intro">A clear update helps students adjust their plans.</p>
+          <form className="tool-form" onSubmit={submitDelay}>
+            <div className="field-row">
+              <label className="field">
+                <span>Delay (minutes)</span>
+                <input min="0" onChange={(event) => setDelayMinutes(event.target.value)} placeholder="10" required type="number" value={delayMinutes} />
+              </label>
+              <label className="field field--wide">
+                <span>Reason</span>
+                <input maxLength="1000" onChange={(event) => setDelayReason(event.target.value)} placeholder="Traffic near the main road" required value={delayReason} />
+              </label>
+            </div>
+            <button className="button button--outline button--wide" disabled={!selectedTrip || selectedTrip.status === 'completed' || delayBusy} type="submit">
+              {delayBusy ? 'Sending alert…' : 'Send delay alert'}
+            </button>
+          </form>
+        </article>
+      </section>
+    </DashboardLayout>
+  )
+}
+
+export default DriverDashboard
