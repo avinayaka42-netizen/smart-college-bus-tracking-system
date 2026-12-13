@@ -2,22 +2,31 @@ import "dotenv/config";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 
 const messagingPromise = (async () => {
-  if (!serviceAccountPath) {
-    console.info("Firebase Admin push notifications are disabled: no service account configured.");
-    return null;
-  }
-
-  const resolvedPath = path.resolve(serviceAccountPath);
-  if (!existsSync(resolvedPath)) {
-    console.warn("Firebase Admin push notifications are disabled: service account file was not found.");
+  let serviceAccount;
+  try {
+    if (serviceAccountJson) {
+      serviceAccount = JSON.parse(serviceAccountJson);
+    } else if (serviceAccountPath) {
+      const resolvedPath = path.resolve(serviceAccountPath);
+      if (!existsSync(resolvedPath)) {
+        console.warn("Firebase Admin push notifications are disabled: service account file was not found.");
+        return null;
+      }
+      serviceAccount = JSON.parse(readFileSync(resolvedPath, "utf8"));
+    } else {
+      console.info("Firebase Admin push notifications are disabled: no service account configured.");
+      return null;
+    }
+  } catch (error) {
+    console.error("Firebase Admin service account could not be loaded:", error.message);
     return null;
   }
 
   try {
-    const serviceAccount = JSON.parse(readFileSync(resolvedPath, "utf8"));
     const [{ cert, getApps, initializeApp }, { getMessaging }] = await Promise.all([
       import("firebase-admin/app"),
       import("firebase-admin/messaging"),

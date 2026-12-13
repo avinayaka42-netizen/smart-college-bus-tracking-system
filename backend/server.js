@@ -16,6 +16,22 @@ const app = express();
 const port = Number(process.env.PORT) || 3000;
 const allowedRoles = new Set(["student", "driver"]);
 const allowedStatuses = new Set(["pending", "approved", "rejected"]);
+const configuredCorsOrigins = process.env.CORS_ORIGINS
+  ?.split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const corsOptions =
+  process.env.CORS_ORIGINS === undefined
+    ? undefined
+    : {
+        origin(origin, callback) {
+          const isAllowed =
+            !origin ||
+            origin === "http://localhost:5173" ||
+            configuredCorsOrigins.includes(origin);
+          callback(null, isAllowed);
+        },
+      };
 
 function isPositiveInteger(value) {
   return Number.isSafeInteger(value) && value > 0;
@@ -58,7 +74,7 @@ function plannedTimeAsIso(time) {
   return date.toISOString();
 }
 
-app.use(cors());
+app.use(cors(corsOptions));
 app.use(express.json());
 
 app.get("/api/health", (_req, res) => {
