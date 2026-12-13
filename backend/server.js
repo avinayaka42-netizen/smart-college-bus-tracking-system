@@ -558,6 +558,91 @@ app.post(
   },
 );
 
+async function getTripStopProgress(trip) {
+  const [routeStops] = await pool.execute(
+    `SELECT id, route_id, stop_name, stop_order, latitude, longitude,
+            planned_arrival_time
+     FROM route_stops WHERE route_id = ? ORDER BY stop_order`,
+    [trip.route_id],
+  );
+  let locationHistory = [];
+  if (trip.id && trip.started_at) {
+    const [locations] = await pool.execute(
+      `SELECT latitude, longitude, recorded_at
+       FROM live_locations
+       WHERE trip_id = ? AND recorded_at >= ?
+       ORDER BY recorded_at ASC, id ASC`,
+      [trip.id, trip.started_at],
+    );
+    locationHistory = locations;
+  }
+
+  const reachedAtByStop = new Map();
+  for (const location of locationHistory) {
+    for (const stop of routeStops) {
+      if (reachedAtByStop.has(stop.id)) continue;
+      const distanceKm = haversineDistanceKm(
+        Number(location.latitude),
+        Number(location.longitude),
+        Number(stop.latitude),
+        Number(stop.longitude),
+      );
+      if (distanceKm <= 0.2) {
+        reachedAtByStop.set(stop.id, location.recorded_at);
+      }
+    }
+  }
+
+  const finalStop = routeStops[routeStops.length - 1] ?? null;
+  if (
+    finalStop &&
+    trip.reached_campus_at &&
+    !reachedAtByStop.has(finalStop.id)
+  ) {
+    reachedAtByStop.set(finalStop.id, trip.reached_campus_at);
+  }
+
+  const latestLocation = locationHistory[locationHistory.length - 1] ?? null;
+  const nextUnreachedStopId =
+    routeStops.find((stop) => !reachedAtByStop.has(stop.id))?.id ?? null;
+  const stops = routeStops.map((stop) => {
+    const reachedAt = reachedAtByStop.get(stop.id) ?? null;
+    const distanceKm = latestLocation
+      ? haversineDistanceKm(
+          Number(latestLocation.latitude),
+          Number(latestLocation.longitude),
+          Number(stop.latitude),
+          Number(stop.longitude),
+        )
+      : null;
+    const arriving =
+      !reachedAt &&
+      stop.id === nextUnreachedStopId &&
+      distanceKm !== null &&
+      distanceKm <= 0.3;
+
+    return {
+      ...stop,
+      latitude: Number(stop.latitude),
+      longitude: Number(stop.longitude),
+      status: reachedAt ? "reached" : arriving ? "arriving" : "upcoming",
+      reached_at: reachedAt,
+      distance_km: distanceKm,
+    };
+  });
+  const campusReachedAt = finalStop
+    ? reachedAtByStop.get(finalStop.id) ?? trip.reached_campus_at ?? null
+    : trip.reached_campus_at ?? null;
+  const nextStop = stops.find((stop) => stop.status !== "reached") ?? null;
+
+  return {
+    stops,
+    next_stop: nextStop,
+    campus_reached: campusReachedAt !== null,
+    campus_reached_at: campusReachedAt,
+  };
+}
+
 app.get(
   "/api/driver/trips",
   verifyJwt,
@@ -596,9 +681,10 @@ app.get(
             trips: [],
           });
         }
+        const progress = await getTripStopProgress(trip);
         return res.json({
           message: "Trip is assigned to this driver.",
-          trips: [trip],
+          trips: [{ ...trip, ...progress }],
         });
       }
 
@@ -615,7 +701,13 @@ app.get(
       if (trips.length === 0) {
         return res.json({ trips: [], message: "No trips are assigned to this driver." });
       }
-      return res.json({ trips });
+      const tripsWithProgress = await Promise.all(
+        trips.map(async (trip) => ({
+          ...trip,
+          ...(await getTripStopProgress(trip)),
+        })),
+      );
+      return res.json({ trips: tripsWithProgress });
     } catch (error) {
       return next(error);
     }
@@ -916,6 +1008,8 @@ app.get(
           stops: [],
           boarding: null,
           estimated_campus_reaching_at: null,
+          campus_reached: false,
+          campus_reached_at: null,
           message: "No route assigned yet",
         });
       }
@@ -943,11 +1037,8 @@ app.get(
         [routeId],
       );
       const trip = trips[0] ?? null;
-      const [stops] = await pool.execute(
-        `SELECT id, route_id, stop_name, stop_order, latitude, longitude,
-                planned_arrival_time
-         FROM route_stops WHERE route_id = ? ORDER BY stop_order`,
-        [routeId],
+      const stopProgress = await getTripStopProgress(
+        trip ?? { route_id: routeId },
       );
 
       const liveLocation =
@@ -969,7 +1060,14 @@ app.get(
         liveLocation?.speed_kmph && liveLocation.speed_kmph > 0
           ? liveLocation.speed_kmph
           : DEFAULT_BUS_SPEED_KMPH;
-      const trackedStops = stops.map((stop) => {
+      const trackedStops = stopProgress.stops.map((stop) => {
+        if (stop.status === "reached" || stop.status === "arriving") {
+          return {
+            ...stop,
+            live_eta_minutes: null,
+            estimated_arrival_at: null,
+          };
+        }
         if (!liveLocation) {
           return {
             ...stop,
@@ -978,12 +1076,14 @@ app.get(
           };
         }
 
-        const distanceKm = haversineDistanceKm(
-          liveLocation.latitude,
-          liveLocation.longitude,
-          Number(stop.latitude),
-          Number(stop.longitude),
-        );
+        const distanceKm =
+          stop.distance_km ??
+          haversineDistanceKm(
+            liveLocation.latitude,
+            liveLocation.longitude,
+            Number(stop.latitude),
+            Number(stop.longitude),
+          );
         const etaMinutes = Math.ceil((distanceKm / etaSpeed) * 60);
         return {
           ...stop,
@@ -995,6 +1095,29 @@ app.get(
         };
       });
       const campusStop = trackedStops[trackedStops.length - 1] ?? null;
+      const campusReachedAt =
+        stopProgress.campus_reached_at ?? trip?.reached_campus_at ?? null;
+      let estimatedCampusReachingAt = campusReachedAt;
+      if (!estimatedCampusReachingAt && campusStop) {
+        if (liveLocation) {
+          const campusDistanceKm =
+            campusStop.distance_km ??
+            haversineDistanceKm(
+              liveLocation.latitude,
+              liveLocation.longitude,
+              Number(campusStop.latitude),
+              Number(campusStop.longitude),
+            );
+          const campusEtaMinutes = Math.ceil(
+            (campusDistanceKm / etaSpeed) * 60,
+          );
+          estimatedCampusReachingAt = new Date(
+            Date.now() + campusEtaMinutes * 60_000,
+          ).toISOString();
+        } else {
+          estimatedCampusReachingAt = campusStop.estimated_arrival_at;
+        }
+      }
 
       let boarding = null;
       if (trip && req.user.role === "student") {
@@ -1029,7 +1152,9 @@ app.get(
         stale_gps: staleGps,
         stops: trackedStops,
         boarding,
-        estimated_campus_reaching_at: campusStop?.estimated_arrival_at ?? null,
+        estimated_campus_reaching_at: estimatedCampusReachingAt,
+        campus_reached: stopProgress.campus_reached,
+        campus_reached_at: campusReachedAt,
       });
     } catch (error) {
       return next(error);

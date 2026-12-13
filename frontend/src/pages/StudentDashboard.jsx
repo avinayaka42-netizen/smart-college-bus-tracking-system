@@ -202,7 +202,12 @@ function StudentDashboard({ user, onLogout }) {
   const stopPositions = stops.map((stop) => [Number(stop.latitude), Number(stop.longitude)])
   const mapCenter = busPosition || stopPositions[0] || defaultCenter
   const routeLine = busPosition ? [busPosition, ...stopPositions] : stopPositions
-  const campusTime = formatDateTime(tracking?.estimated_campus_reaching_at)
+  const campusReachedAt =
+    tracking?.campus_reached_at ?? tracking?.trip?.reached_campus_at ?? null
+  const campusReached = Boolean(tracking?.campus_reached || campusReachedAt)
+  const campusTime = formatDateTime(
+    campusReached ? campusReachedAt : tracking?.estimated_campus_reaching_at,
+  )
   const boardingTime = tracking?.boarding?.boarded_at
     ? new Date(tracking.boarding.boarded_at).toLocaleTimeString([], {
         hour: 'numeric',
@@ -259,9 +264,13 @@ function StudentDashboard({ user, onLogout }) {
         <article className="summary-card">
           <span className="summary-icon summary-icon--orange">◷</span>
           <div>
-            <span className="summary-label">CAMPUS ARRIVAL</span>
-            <strong>{campusTime}</strong>
-            <small>Estimated reaching time</small>
+            <span className="summary-label">{campusReached ? 'CAMPUS STATUS' : 'CAMPUS ARRIVAL'}</span>
+            <strong>{campusReached ? 'Reached campus' : campusTime}</strong>
+            <small>
+              {campusReached
+                ? `Reached at ${formatDateTime(campusReachedAt)}`
+                : 'Estimated reaching time'}
+            </small>
           </div>
         </article>
         <article className="summary-card summary-card--status">
@@ -284,13 +293,6 @@ function StudentDashboard({ user, onLogout }) {
           </div>
         </article>
       </section>
-
-      {tracking?.stale_gps && (
-        <div className="stale-banner">
-          <span className="stale-banner-icon">!</span>
-          <span><strong>Bus location may be out of date.</strong> The driver’s GPS hasn’t updated in over a minute.</span>
-        </div>
-      )}
 
       <section className="student-main-grid">
         <article className="panel map-panel">
@@ -422,8 +424,17 @@ function StudentDashboard({ user, onLogout }) {
                   <span className="timeline-planned">Planned · {formatTime(stop.planned_arrival_time)}</span>
                 </div>
                 <div className="timeline-eta">
-                  <span className="summary-label">LIVE ETA</span>
-                  {stop.live_eta_minutes === null || stop.live_eta_minutes === undefined ? (
+                  <span className="summary-label">
+                    {stop.status === 'reached' || stop.status === 'arriving' ? 'STOP STATUS' : 'LIVE ETA'}
+                  </span>
+                  {stop.status === 'reached' ? (
+                    <>
+                      <strong>Reached</strong>
+                      <small>{formatDateTime(stop.reached_at)}</small>
+                    </>
+                  ) : stop.status === 'arriving' ? (
+                    <strong>Arriving</strong>
+                  ) : stop.live_eta_minutes === null || stop.live_eta_minutes === undefined ? (
                     <strong className="eta-muted">—</strong>
                   ) : (
                     <>
@@ -438,8 +449,11 @@ function StudentDashboard({ user, onLogout }) {
         )}
         <div className="campus-arrival-strip">
           <span className="arrival-icon">⌂</span>
-          <div><span className="summary-label">ESTIMATED CAMPUS REACHING TIME</span><strong>{campusTime}</strong></div>
-          {tracking?.trip?.reached_campus_at && <small>Reached at {formatDateTime(tracking.trip.reached_campus_at)}</small>}
+          <div>
+            <span className="summary-label">ESTIMATED CAMPUS REACHING TIME</span>
+            <strong>{campusReached ? 'Reached campus' : campusTime}</strong>
+            {campusReached && <small>Reached at {formatDateTime(campusReachedAt)}</small>}
+          </div>
         </div>
       </section>
     </DashboardLayout>

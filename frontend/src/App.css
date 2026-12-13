@@ -1225,6 +1225,11 @@
   font-size: 12px;
 }
 
+.campus-arrival-strip > div small {
+  color: #758b7e;
+  font-size: 9px;
+}
+
 .campus-arrival-strip > small {
   margin-left: auto;
   color: #758b7e;

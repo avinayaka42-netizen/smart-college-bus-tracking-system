@@ -20,6 +20,7 @@ function DriverDashboard({ user, onLogout }) {
   const [boardingBusy, setBoardingBusy] = useState(false)
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraStarting, setCameraStarting] = useState(false)
+  const [simulatingStop, setSimulatingStop] = useState(false)
   const [delayMinutes, setDelayMinutes] = useState('')
   const [delayReason, setDelayReason] = useState('')
   const [delayBusy, setDelayBusy] = useState(false)
@@ -153,6 +154,31 @@ function DriverDashboard({ user, onLogout }) {
       toast.success('Demo GPS ping sent.')
     } catch (error) {
       toast.error(getErrorMessage(error, 'Could not send demo GPS ping.'))
+    }
+  }
+
+  async function simulateNextStop() {
+    const nextStop = selectedTrip?.next_stop
+    if (!selectedTrip || !nextStop) return
+
+    setSimulatingStop(true)
+    try {
+      const position = {
+        latitude: Number(nextStop.latitude),
+        longitude: Number(nextStop.longitude),
+      }
+      await api.post(`/api/driver/trips/${selectedTrip.id}/location`, {
+        ...position,
+        speed_kmph: 25,
+      })
+      setGpsPosition({ ...position, isDemo: true })
+      setGpsStatus(`Simulated arrival at ${nextStop.stop_name}`)
+      toast.success(`GPS ping sent at ${nextStop.stop_name}.`)
+      await refreshTrips()
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not simulate the next stop.'))
+    } finally {
+      setSimulatingStop(false)
     }
   }
 
@@ -409,6 +435,14 @@ function DriverDashboard({ user, onLogout }) {
               type="button"
             >
               Send Demo GPS Ping
+            </button>
+            <button
+              className="button button--outline"
+              disabled={!canOperate || !selectedTrip?.next_stop || simulatingStop}
+              onClick={simulateNextStop}
+              type="button"
+            >
+              {simulatingStop ? 'Simulating…' : 'Simulate Next Stop'}
             </button>
           </div>
           {!canOperate && <p className="field-hint">Start an assigned trip to enable GPS sharing.</p>}
