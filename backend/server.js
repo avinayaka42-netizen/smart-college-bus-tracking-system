@@ -858,6 +858,297 @@ app.get(
   },
 );
 
+app.get(
+  "/api/student/qr-token",
+  verifyJwt,
+  requireRole("student"),
+  (req, res) => {
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({ error: "Authentication is not configured" });
+    }
+
+    const qrToken = jwt.sign(
+      {
+        studentId: req.user.id,
+        routeId: req.user.route_id,
+        type: "boarding_qr",
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: "10m" },
+    );
+    return res.json({ qrToken });
+  },
+);
+
+app.post(
+  "/api/driver/trips/:tripId/board",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    const tripId = Number(req.params.tripId);
+    const body = req.body ?? {};
+    const hasQrToken = Object.hasOwn(body, "qrToken");
+    const hasManualStudentId = Object.hasOwn(body, "studentId");
+
+    if (!isPositiveInteger(tripId)) {
+      return res.status(400).json({ error: "Invalid trip id" });
+    }
+    if (hasQrToken === hasManualStudentId) {
+      return res.status(400).json({ error: "Provide either qrToken or studentId and stopId" });
+    }
+
+    let studentId;
+    let stopId = null;
+    let method;
+    let qrRouteId = null;
+    if (hasQrToken) {
+      if (typeof body.qrToken !== "string" || !body.qrToken.trim()) {
+        return res.status(400).json({ error: "A valid qrToken is required" });
+      }
+
+      try {
+        const payload = jwt.verify(body.qrToken, process.env.JWT_SECRET);
+        if (
+          typeof payload !== "object" ||
+          payload.type !== "boarding_qr" ||
+          !isPositiveInteger(payload.studentId) ||
+          !isPositiveInteger(payload.routeId)
+        ) {
+          return res.status(401).json({ error: "Invalid boarding QR token" });
+        }
+        studentId = payload.studentId;
+        qrRouteId = payload.routeId;
+        method = "QR";
+      } catch {
+        return res.status(401).json({ error: "Invalid or expired boarding QR token" });
+      }
+    } else {
+      studentId = body.studentId;
+      stopId = body.stopId;
+      method = "manual";
+      if (!isPositiveInteger(studentId) || !isPositiveInteger(stopId)) {
+        return res.status(400).json({ error: "Valid studentId and stopId are required" });
+      }
+    }
+
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [trips] = await connection.execute(
+        `SELECT t.id, t.route_id, t.status, b.bus_number
+         FROM trips t
+         JOIN buses b ON b.id = t.bus_id
+         WHERE t.id = ? AND t.driver_id = ?
+         FOR UPDATE`,
+        [tripId, req.user.id],
+      );
+      const trip = trips[0];
+      if (!trip) {
+        await connection.rollback();
+        return res.status(404).json({ error: "Trip not found" });
+      }
+      if (trip.status !== "active") {
+        await connection.rollback();
+        return res.status(409).json({ error: "Trip must be active to record boarding" });
+      }
+      if (qrRouteId !== null && qrRouteId !== trip.route_id) {
+        await connection.rollback();
+        return res.status(403).json({ error: "QR token is not valid for this route" });
+      }
+
+      const [students] = await connection.execute(
+        `SELECT id, route_id FROM users
+         WHERE id = ? AND role = 'student' AND status = 'approved'`,
+        [studentId],
+      );
+      const student = students[0];
+      if (!student || student.route_id !== trip.route_id) {
+        await connection.rollback();
+        return res.status(400).json({ error: "Approved student on this route not found" });
+      }
+
+      if (stopId !== null) {
+        const [stops] = await connection.execute(
+          "SELECT id FROM route_stops WHERE id = ? AND route_id = ?",
+          [stopId, trip.route_id],
+        );
+        if (stops.length === 0) {
+          await connection.rollback();
+          return res.status(400).json({ error: "Stop does not belong to this trip route" });
+        }
+      }
+
+      const [existingBoardings] = await connection.execute(
+        "SELECT id FROM boarding_logs WHERE trip_id = ? AND student_id = ? LIMIT 1",
+        [tripId, studentId],
+      );
+      if (existingBoardings.length > 0) {
+        await connection.rollback();
+        return res.status(409).json({ error: "Student is already boarded on this trip" });
+      }
+
+      const [result] = await connection.execute(
+        `INSERT INTO boarding_logs
+           (trip_id, student_id, stop_id, boarded_at, method)
+         VALUES (?, ?, ?, NOW(), ?)`,
+        [tripId, studentId, stopId, method],
+      );
+      await connection.execute(
+        `INSERT INTO notifications (user_id, title, message, type)
+         VALUES (?, 'Boarding confirmed', ?, 'boarding_confirmed')`,
+        [
+          studentId,
+          `Your boarding on bus ${trip.bus_number} has been recorded.`,
+        ],
+      );
+      const [boardingLogs] = await connection.execute(
+        `SELECT id, trip_id, student_id, stop_id, boarded_at, method
+         FROM boarding_logs WHERE id = ?`,
+        [result.insertId],
+      );
+      await connection.commit();
+      return res.status(201).json({ boarding: boardingLogs[0] });
+    } catch (error) {
+      await connection.rollback();
+      if (error.code === "ER_DUP_ENTRY") {
+        return res.status(409).json({ error: "Student is already boarded on this trip" });
+      }
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);
+
+app.post(
+  "/api/driver/trips/:tripId/delay",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    const tripId = Number(req.params.tripId);
+    const { delayMinutes, reason } = req.body ?? {};
+    const normalizedReason = typeof reason === "string" ? reason.trim() : "";
+
+    if (
+      !isPositiveInteger(tripId) ||
+      !Number.isSafeInteger(delayMinutes) ||
+      delayMinutes < 0 ||
+      delayMinutes > 2147483647 ||
+      !normalizedReason ||
+      normalizedReason.length > 1000
+    ) {
+      return res.status(400).json({ error: "Invalid delay alert details" });
+    }
+
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [trips] = await connection.execute(
+        "SELECT id, route_id, status FROM trips WHERE id = ? AND driver_id = ? FOR UPDATE",
+        [tripId, req.user.id],
+      );
+      const trip = trips[0];
+      if (!trip) {
+        await connection.rollback();
+        return res.status(404).json({ error: "Trip not found" });
+      }
+      if (trip.status === "completed") {
+        await connection.rollback();
+        return res.status(409).json({ error: "Cannot report a delay for a completed trip" });
+      }
+
+      await connection.execute(
+        "UPDATE trips SET delay_minutes = ? WHERE id = ?",
+        [delayMinutes, tripId],
+      );
+      await connection.execute(
+        `INSERT INTO notifications (route_id, title, message, type)
+         VALUES (?, 'Bus delay alert', ?, 'delay_alert')`,
+        [trip.route_id, `Trip ${tripId} is delayed by ${delayMinutes} minutes: ${normalizedReason}`],
+      );
+      await connection.commit();
+      return res.status(201).json({ trip_id: tripId, delay_minutes: delayMinutes });
+    } catch (error) {
+      await connection.rollback();
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);
+
+app.get("/api/notifications", verifyJwt, async (req, res, next) => {
+  try {
+    const [notifications] =
+      req.user.role === "admin"
+        ? await pool.execute(
+            `SELECT id, route_id, user_id, title, message, type, created_at
+             FROM notifications
+             ORDER BY created_at DESC, id DESC
+             LIMIT 30`,
+          )
+        : await pool.execute(
+            `SELECT id, route_id, user_id, title, message, type, created_at
+             FROM notifications
+             WHERE user_id = ?
+                OR route_id = ?
+                OR (route_id IS NULL AND user_id IS NULL)
+             ORDER BY created_at DESC, id DESC
+             LIMIT 30`,
+            [req.user.id, req.user.route_id],
+          );
+    return res.json({ notifications });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post(
+  "/api/admin/notifications",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const { title, message, route_id: routeId = null } = req.body ?? {};
+    const normalizedTitle = typeof title === "string" ? title.trim() : "";
+    const normalizedMessage = typeof message === "string" ? message.trim() : "";
+
+    if (
+      !normalizedTitle ||
+      normalizedTitle.length > 200 ||
+      !normalizedMessage ||
+      (routeId !== null && !isPositiveInteger(routeId))
+    ) {
+      return res.status(400).json({ error: "Invalid announcement details" });
+    }
+
+    try {
+      if (routeId !== null) {
+        const [routes] = await pool.execute(
+          "SELECT id FROM routes WHERE id = ?",
+          [routeId],
+        );
+        if (routes.length === 0) {
+          return res.status(404).json({ error: "Route not found" });
+        }
+      }
+      const [result] = await pool.execute(
+        `INSERT INTO notifications (route_id, title, message, type)
+         VALUES (?, ?, ?, 'announcement')`,
+        [routeId, normalizedTitle, normalizedMessage],
+      );
+      return res.status(201).json({
+        id: result.insertId,
+        route_id: routeId,
+        title: normalizedTitle,
+        message: normalizedMessage,
+        type: "announcement",
+      });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
 app.use((error, _req, res, _next) => {
   console.error("API request failed:", error.message);
   return res.status(500).json({ error: "Internal server error" });
