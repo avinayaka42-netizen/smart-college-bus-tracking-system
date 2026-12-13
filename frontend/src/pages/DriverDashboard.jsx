@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Html5Qrcode } from 'html5-qrcode'
 import { toast } from 'react-toastify'
 import api, { getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
@@ -17,9 +18,14 @@ function DriverDashboard({ user, onLogout }) {
   const [studentId, setStudentId] = useState('')
   const [stopId, setStopId] = useState('')
   const [boardingBusy, setBoardingBusy] = useState(false)
+  const [cameraActive, setCameraActive] = useState(false)
+  const [cameraStarting, setCameraStarting] = useState(false)
   const [delayMinutes, setDelayMinutes] = useState('')
   const [delayReason, setDelayReason] = useState('')
   const [delayBusy, setDelayBusy] = useState(false)
+  const qrScannerRef = useRef(null)
+  const cameraActiveRef = useRef(false)
+  const scanSubmittingRef = useRef(false)
 
   const refreshTrips = useCallback(async () => {
     try {
@@ -49,6 +55,19 @@ function DriverDashboard({ user, onLogout }) {
       window.clearInterval(intervalId)
     }
   }, [refreshTrips])
+
+  useEffect(() => () => {
+    const scanner = qrScannerRef.current
+    if (!scanner) return
+    qrScannerRef.current = null
+    const stop = cameraActiveRef.current ? scanner.stop() : Promise.resolve()
+    cameraActiveRef.current = false
+    void stop
+      .then(() => scanner.clear())
+      .catch((error) => {
+        console.error('Could not stop the QR scanner during cleanup:', error.message)
+      })
+  }, [])
 
   const selectedTrip = trips.find((trip) => String(trip.id) === String(selectedTripId))
   const activeTripId = selectedTrip?.id
@@ -114,6 +133,7 @@ function DriverDashboard({ user, onLogout }) {
     try {
       await api.post(`/api/driver/trips/${selectedTrip.id}/${action}`)
       toast.success(action === 'start' ? 'Trip started. Safe travels!' : 'Trip marked as complete.')
+      if (action === 'complete') await stopCamera()
       setSharing(false)
       await refreshTrips()
     } catch (error) {
@@ -136,25 +156,114 @@ function DriverDashboard({ user, onLogout }) {
     }
   }
 
-  async function recordBoarding(event) {
-    event.preventDefault()
-    if (!selectedTrip) return
+  async function stopCamera() {
+    const scanner = qrScannerRef.current
+    if (!scanner) {
+      setCameraActive(false)
+      cameraActiveRef.current = false
+      return
+    }
+
+    qrScannerRef.current = null
+    try {
+      if (cameraActiveRef.current) await scanner.stop()
+    } catch (error) {
+      console.error('Could not stop the QR camera:', error.message)
+      toast.error('Could not stop the camera cleanly. You may need to close the browser camera prompt.')
+    } finally {
+      cameraActiveRef.current = false
+      setCameraActive(false)
+      try {
+        scanner.clear()
+      } catch (error) {
+        console.error('Could not clear the QR scanner:', error.message)
+      }
+    }
+  }
+
+  async function recordQrBoarding(token, fromCamera = false) {
+    if (!selectedTrip || !token.trim()) return
     setBoardingBusy(true)
     try {
-      const payload =
-        boardingMode === 'qr'
-          ? { qrToken: qrToken.trim() }
-          : { studentId: Number(studentId), stopId: Number(stopId) }
       const { data } = await api.post(
         `/api/driver/trips/${selectedTrip.id}/board`,
-        payload,
+        { qrToken: token.trim() },
       )
       toast.success(`Boarding recorded at ${new Date(data.boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`)
       setQrToken('')
+    } catch (error) {
+      if (error.response?.status === 409) {
+        toast.error('This student is already boarded on this trip.')
+      } else {
+        toast.error(getErrorMessage(error, 'Could not record boarding.'))
+      }
+    } finally {
+      setBoardingBusy(false)
+      if (fromCamera) {
+        await stopCamera()
+        scanSubmittingRef.current = false
+      }
+    }
+  }
+
+  async function startCamera() {
+    if (!canOperate) {
+      toast.error('Start an active trip before scanning boarding passes.')
+      return
+    }
+
+    setCameraStarting(true)
+    const scanner = new Html5Qrcode('driver-qr-reader')
+    qrScannerRef.current = scanner
+    try {
+      await scanner.start(
+        { facingMode: 'environment' },
+        { fps: 10, qrbox: { width: 240, height: 240 } },
+        (decodedText) => {
+          if (scanSubmittingRef.current) return
+          scanSubmittingRef.current = true
+          void recordQrBoarding(decodedText, true)
+        },
+        () => {},
+      )
+      cameraActiveRef.current = true
+      setCameraActive(true)
+    } catch (error) {
+      qrScannerRef.current = null
+      try {
+        scanner.clear()
+      } catch (clearError) {
+        console.error('Could not clear the QR scanner after a start failure:', clearError.message)
+      }
+      toast.error(error.message || 'Could not start the camera. Check camera permissions and try again.')
+    } finally {
+      setCameraStarting(false)
+    }
+  }
+
+  async function recordBoarding(event) {
+    event.preventDefault()
+    if (!selectedTrip) return
+    if (boardingMode === 'qr') {
+      await recordQrBoarding(qrToken)
+      return
+    }
+
+    setBoardingBusy(true)
+    try {
+      const { data } = await api.post(
+        `/api/driver/trips/${selectedTrip.id}/board`,
+        { studentId: Number(studentId), stopId: Number(stopId) },
+      )
+      toast.success(`Boarding recorded at ${new Date(data.boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`)
       setStudentId('')
       setStopId('')
     } catch (error) {
-      toast.error(getErrorMessage(error, 'Could not record boarding.'))
+      if (error.response?.status === 409) {
+        toast.error('This student is already boarded on this trip.')
+      } else {
+        toast.error(getErrorMessage(error, 'Could not record boarding.'))
+      }
     } finally {
       setBoardingBusy(false)
     }
@@ -214,6 +323,7 @@ function DriverDashboard({ user, onLogout }) {
                   key={trip.id}
                   onClick={() => {
                     if (trip.status !== 'active') setSharing(false)
+                    void stopCamera()
                     setSelectedTripId(String(trip.id))
                   }}
                   type="button"
@@ -309,6 +419,35 @@ function DriverDashboard({ user, onLogout }) {
             <div><span className="eyebrow">PASSENGER CHECK-IN</span><h2>Record boarding</h2></div>
             <span className="tool-icon tool-icon--green">✓</span>
           </div>
+          <details
+            className="camera-scan-section"
+            onToggle={(event) => {
+              if (!event.currentTarget.open) void stopCamera()
+            }}
+          >
+            <summary>Scan Student QR</summary>
+            <p className="panel-intro">Scan a student’s short-lived boarding pass with this device camera.</p>
+            <div className="camera-scan-actions">
+              <button
+                className="button button--primary button--small"
+                disabled={!canOperate || cameraStarting || cameraActive || boardingBusy}
+                onClick={startCamera}
+                type="button"
+              >
+                {cameraStarting ? 'Starting…' : 'Start Camera'}
+              </button>
+              <button
+                className="button button--outline button--small"
+                disabled={cameraStarting || !cameraActive}
+                onClick={() => void stopCamera()}
+                type="button"
+              >
+                Stop Camera
+              </button>
+            </div>
+            <div className="camera-scan-view" id="driver-qr-reader" />
+            {!canOperate && <p className="field-hint">Start an active trip before opening the camera.</p>}
+          </details>
           <div className="segmented-control" role="tablist" aria-label="Boarding method">
             <button className={boardingMode === 'qr' ? 'active' : ''} onClick={() => setBoardingMode('qr')} role="tab" type="button">Scan / paste QR</button>
             <button className={boardingMode === 'manual' ? 'active' : ''} onClick={() => setBoardingMode('manual')} role="tab" type="button">Manual entry</button>

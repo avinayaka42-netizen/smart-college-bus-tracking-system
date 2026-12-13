@@ -6,6 +6,11 @@ import jwt from "jsonwebtoken";
 import pool from "./db.js";
 import { DEFAULT_BUS_SPEED_KMPH, haversineDistanceKm } from "./geo.js";
 import { requireRole, verifyJwt } from "./middleware/auth.js";
+import {
+  sendRoutePush,
+  sendUserPush,
+  subscribeTokenToRoute,
+} from "./push.js";
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
@@ -14,6 +19,14 @@ const allowedStatuses = new Set(["pending", "approved", "rejected"]);
 
 function isPositiveInteger(value) {
   return Number.isSafeInteger(value) && value > 0;
+}
+
+async function attemptPush(label, send) {
+  try {
+    await send();
+  } catch (error) {
+    console.error(`Firebase push delivery failed (${label}):`, error.message);
+  }
 }
 
 function isCoordinatePair(latitude, longitude) {
@@ -50,6 +63,18 @@ app.use(express.json());
 
 app.get("/api/health", (_req, res) => {
   res.json({ status: "ok" });
+});
+
+app.get("/api/public/routes", async (_req, res, next) => {
+  try {
+    const [routes] = await pool.execute(
+      `SELECT id, route_name, depot_name, campus_name
+       FROM routes ORDER BY id`,
+    );
+    return res.json({ routes });
+  } catch (error) {
+    return next(error);
+  }
 });
 
 app.post("/api/auth/register", async (req, res, next) => {
@@ -641,6 +666,14 @@ async function transitionDriverTrip({
       ],
     );
     await connection.commit();
+    await attemptPush(`trip ${newStatus}`, () =>
+      sendRoutePush(
+        trip.route_id,
+        notificationTitle,
+        `Trip ${tripId} has ${newStatus}.`,
+        { tripId, type: notificationType },
+      ),
+    );
     return { trip_id: tripId, status: newStatus };
   } catch (error) {
     await connection.rollback();
@@ -741,14 +774,19 @@ app.post(
         .filter((stop) => stop.distance_km <= 0.5)
         .sort((first, second) => first.distance_km - second.distance_km)[0];
 
+      let nearbyNotification = null;
       if (nearbyStop) {
+        nearbyNotification = {
+          title: `Bus approaching ${nearbyStop.stop_name}`,
+          message: `Trip ${tripId} is within 500 m of ${nearbyStop.stop_name}.`,
+        };
         await connection.execute(
           `INSERT INTO notifications (route_id, title, message, type)
            VALUES (?, ?, ?, 'stop_approach')`,
           [
             trip.route_id,
-            `Bus approaching ${nearbyStop.stop_name}`,
-            `Trip ${tripId} is within 500 m of ${nearbyStop.stop_name}.`,
+            nearbyNotification.title,
+            nearbyNotification.message,
           ],
         );
       }
@@ -759,6 +797,15 @@ app.post(
         [result.insertId],
       );
       await connection.commit();
+      if (nearbyNotification) {
+        await attemptPush("stop approach", () =>
+          sendRoutePush(trip.route_id, nearbyNotification.title, nearbyNotification.message, {
+            tripId,
+            stopId: nearbyStop.id,
+            type: "stop_approach",
+          }),
+        );
+      }
       return res.status(201).json({
         location: locations[0],
         nearby_stop: nearbyStop
@@ -1139,6 +1186,15 @@ app.post(
         [result.insertId],
       );
       await connection.commit();
+      await attemptPush("boarding confirmation", () =>
+        sendUserPush(
+          pool,
+          studentId,
+          "Boarding confirmed",
+          `Your boarding on bus ${trip.bus_number} has been recorded.`,
+          { tripId, method, type: "boarding_confirmed" },
+        ),
+      );
       return res.status(201).json({ boarding: boardingLogs[0] });
     } catch (error) {
       await connection.rollback();
@@ -1199,6 +1255,14 @@ app.post(
         [trip.route_id, `Trip ${tripId} is delayed by ${delayMinutes} minutes: ${normalizedReason}`],
       );
       await connection.commit();
+      await attemptPush("delay alert", () =>
+        sendRoutePush(
+          trip.route_id,
+          "Bus delay alert",
+          `Trip ${tripId} is delayed by ${delayMinutes} minutes: ${normalizedReason}`,
+          { tripId, delayMinutes, type: "delay_alert" },
+        ),
+      );
       return res.status(201).json({ trip_id: tripId, delay_minutes: delayMinutes });
     } catch (error) {
       await connection.rollback();
@@ -1230,6 +1294,47 @@ app.get("/api/notifications", verifyJwt, async (req, res, next) => {
             [req.user.id, req.user.route_id],
           );
     return res.json({ notifications });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/notifications/token", verifyJwt, async (req, res, next) => {
+  const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
+  if (!token || token.length > 512) {
+    return res.status(400).json({ error: "A valid FCM token is required" });
+  }
+
+  try {
+    const [users] = await pool.execute(
+      "SELECT route_id FROM users WHERE id = ? LIMIT 1",
+      [req.user.id],
+    );
+    if (users.length === 0) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    const routeId = users[0].route_id ?? null;
+    await pool.execute(
+      `INSERT INTO fcm_tokens (user_id, token, route_id)
+       VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE route_id = VALUES(route_id), updated_at = CURRENT_TIMESTAMP`,
+      [req.user.id, token, routeId],
+    );
+
+    let subscribed = false;
+    if (routeId !== null) {
+      try {
+        subscribed = await subscribeTokenToRoute(token, routeId);
+      } catch (error) {
+        console.error("Firebase route subscription failed:", error.message);
+      }
+    }
+    return res.status(201).json({
+      message: "Push token saved",
+      route_id: routeId,
+      subscribed,
+    });
   } catch (error) {
     return next(error);
   }
@@ -1268,6 +1373,26 @@ app.post(
          VALUES (?, ?, ?, 'announcement')`,
         [routeId, normalizedTitle, normalizedMessage],
       );
+      if (routeId !== null) {
+        await attemptPush("admin announcement", () =>
+          sendRoutePush(routeId, normalizedTitle, normalizedMessage, {
+            type: "announcement",
+          }),
+        );
+      } else {
+        const [subscribers] = await pool.execute(
+          "SELECT DISTINCT user_id FROM fcm_tokens",
+        );
+        await Promise.all(
+          subscribers.map(({ user_id: userId }) =>
+            attemptPush(`admin announcement for user ${userId}`, () =>
+              sendUserPush(pool, userId, normalizedTitle, normalizedMessage, {
+                type: "announcement",
+              }),
+            ),
+          ),
+        );
+      }
       return res.status(201).json({
         id: result.insertId,
         route_id: routeId,
@@ -1286,6 +1411,30 @@ app.use((error, _req, res, _next) => {
   return res.status(500).json({ error: "Internal server error" });
 });
 
-app.listen(port, () => {
-  console.log(`Smart Bus API listening on port ${port}`);
-});
+async function startServer() {
+  try {
+    await pool.execute(
+      `CREATE TABLE IF NOT EXISTS fcm_tokens (
+         id INT NOT NULL AUTO_INCREMENT,
+         user_id INT UNSIGNED NOT NULL,
+         token VARCHAR(512) NOT NULL,
+         route_id INT UNSIGNED NULL,
+         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+         PRIMARY KEY (id),
+         UNIQUE KEY uq_user_token (user_id, token),
+         KEY idx_fcm_tokens_route (route_id),
+         CONSTRAINT fk_fcm_tokens_user
+           FOREIGN KEY (user_id) REFERENCES users (id)
+           ON DELETE CASCADE
+       ) ENGINE=InnoDB`,
+    );
+    app.listen(port, () => {
+      console.log(`Smart Bus API listening on port ${port}`);
+    });
+  } catch (error) {
+    console.error("Could not ensure the fcm_tokens table exists:", error.message);
+    process.exitCode = 1;
+  }
+}
+
+void startServer();

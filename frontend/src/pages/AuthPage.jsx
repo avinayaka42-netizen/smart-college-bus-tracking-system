@@ -18,7 +18,7 @@ function AuthPage({ mode, onAuthenticated }) {
 
     let active = true
     api
-      .get('/api/admin/routes')
+      .get('/api/public/routes')
       .then(({ data }) => {
         if (active) setRoutes(data.routes || [])
       })
@@ -46,7 +46,7 @@ function AuthPage({ mode, onAuthenticated }) {
         const payload = {
           ...form,
           role,
-          route_id: routeId ? Number(routeId) : null,
+          route_id: role === 'student' && routeId ? Number(routeId) : null,
         }
         await api.post('/api/auth/register', payload)
         setSuccess(
@@ -167,22 +167,30 @@ function AuthPage({ mode, onAuthenticated }) {
                       <option value="driver">Driver</option>
                     </select>
                   </label>
-                  {routes.length > 0 && (
+                  {role === 'student' && (
                     <label className="field">
                       <span>Route <em>optional</em></span>
-                      <select value={routeId} onChange={(event) => setRouteId(event.target.value)}>
-                        <option value="">Choose later</option>
+                      <select
+                        disabled={routes.length === 0}
+                        value={routeId}
+                        onChange={(event) => setRouteId(event.target.value)}
+                      >
+                        <option value="">
+                          {routes.length > 0 ? 'Choose later' : 'No routes available'}
+                        </option>
                         {routes.map((route) => (
                           <option key={route.id} value={route.id}>
-                            {route.route_name}
+                            {route.route_name} · {route.depot_name} to {route.campus_name}
                           </option>
                         ))}
                       </select>
                     </label>
                   )}
                 </div>
-                {routes.length === 0 && (
-                  <p className="field-hint">You can register without a route. An administrator can assign one later.</p>
+                {role === 'student' && routes.length === 0 && (
+                  <p className="field-hint">
+                    No routes are available yet. You can register without one; an administrator can assign it later.
+                  </p>
                 )}
               </>
             )}

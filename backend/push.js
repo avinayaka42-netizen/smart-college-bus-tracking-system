@@ -1,0 +1,86 @@
+import "dotenv/config";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+
+const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
+
+const messagingPromise = (async () => {
+  if (!serviceAccountPath) {
+    console.info("Firebase Admin push notifications are disabled: no service account configured.");
+    return null;
+  }
+
+  const resolvedPath = path.resolve(serviceAccountPath);
+  if (!existsSync(resolvedPath)) {
+    console.warn("Firebase Admin push notifications are disabled: service account file was not found.");
+    return null;
+  }
+
+  try {
+    const serviceAccount = JSON.parse(readFileSync(resolvedPath, "utf8"));
+    const [{ cert, getApps, initializeApp }, { getMessaging }] = await Promise.all([
+      import("firebase-admin/app"),
+      import("firebase-admin/messaging"),
+    ]);
+    const app =
+      getApps().find((existingApp) => existingApp.name === "[DEFAULT]") ??
+      initializeApp({ credential: cert(serviceAccount) });
+    return getMessaging(app);
+  } catch (error) {
+    console.error("Firebase Admin push notifications could not be initialized:", error.message);
+    return null;
+  }
+})();
+
+function normalizeData(data) {
+  return Object.fromEntries(
+    Object.entries(data ?? {}).map(([key, value]) => [
+      key,
+      typeof value === "string" ? value : JSON.stringify(value) ?? "",
+    ]),
+  );
+}
+
+async function sendToTokens(messaging, tokens, title, body, data) {
+  for (let index = 0; index < tokens.length; index += 500) {
+    const messages = tokens.slice(index, index + 500).map((token) => ({
+      token,
+      notification: { title, body },
+      data: normalizeData(data),
+    }));
+    await messaging.sendEach(messages);
+  }
+}
+
+export async function subscribeTokenToRoute(token, routeId) {
+  const messaging = await messagingPromise;
+  if (!messaging || !routeId) return false;
+  await messaging.subscribeToTopic(token, `route_${routeId}`);
+  return true;
+}
+
+export async function sendRoutePush(routeId, title, body, data) {
+  const messaging = await messagingPromise;
+  if (!messaging || !routeId) return false;
+  await messaging.send({
+    topic: `route_${routeId}`,
+    notification: { title, body },
+    data: normalizeData(data),
+  });
+  return true;
+}
+
+export async function sendUserPush(pool, userId, title, body, data) {
+  const messaging = await messagingPromise;
+  if (!messaging) return false;
+
+  const [rows] = await pool.execute(
+    "SELECT token FROM fcm_tokens WHERE user_id = ?",
+    [userId],
+  );
+  const tokens = rows.map((row) => row.token);
+  if (tokens.length === 0) return false;
+
+  await sendToTokens(messaging, tokens, title, body, data);
+  return true;
+}

@@ -7,6 +7,11 @@ import 'leaflet/dist/leaflet.css'
 import api, { getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
 import NotificationCenter from '../components/NotificationCenter'
+import {
+  isFirebasePushConfigured,
+  listenForForegroundMessages,
+  requestFirebasePushToken,
+} from '../firebase'
 
 const defaultCenter = [15.1394, 76.9214]
 
@@ -62,6 +67,8 @@ function StudentDashboard({ user, onLogout }) {
   const [notifications, setNotifications] = useState([])
   const [qrToken, setQrToken] = useState('')
   const [qrBusy, setQrBusy] = useState(false)
+  const [pushBusy, setPushBusy] = useState(false)
+  const [pushEnabled, setPushEnabled] = useState(false)
   const [pageError, setPageError] = useState('')
   const [lastUpdated, setLastUpdated] = useState(null)
   const notificationIds = useRef(new Set())
@@ -117,6 +124,48 @@ function StudentDashboard({ user, onLogout }) {
     }
   }, [])
 
+  useEffect(() => {
+    let active = true
+    let unsubscribe = () => {}
+
+    listenForForegroundMessages((payload) => {
+      const title = payload.notification?.title || 'Smart Bus update'
+      const body = payload.notification?.body
+      toast.info(body ? `${title}: ${body}` : title)
+    })
+      .then((stopListening) => {
+        if (active) unsubscribe = stopListening
+        else stopListening()
+      })
+      .catch((error) => {
+        if (active) console.error('Could not listen for Firebase messages:', error.message)
+      })
+
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
+
+  async function enablePushAlerts() {
+    if (!isFirebasePushConfigured) {
+      toast.info('Push alerts are not configured for this deployment.')
+      return
+    }
+
+    setPushBusy(true)
+    try {
+      const token = await requestFirebasePushToken()
+      await api.post('/api/notifications/token', { token })
+      setPushEnabled(true)
+      toast.success('Push alerts enabled on this device.')
+    } catch (error) {
+      toast.error(getErrorMessage(error, error.message || 'Could not enable push alerts.'))
+    } finally {
+      setPushBusy(false)
+    }
+  }
+
   async function refreshQr() {
     setQrBusy(true)
     try {
@@ -165,7 +214,23 @@ function StudentDashboard({ user, onLogout }) {
     <DashboardLayout
       user={user}
       onLogout={onLogout}
-      headerAction={<NotificationCenter notifications={notifications} />}
+      headerAction={
+        <div className="student-header-actions">
+          <button
+            className="button button--outline button--small"
+            disabled={pushBusy || pushEnabled}
+            onClick={enablePushAlerts}
+            aria-label={pushEnabled ? 'Push alerts enabled' : 'Enable Push Alerts'}
+            type="button"
+          >
+            <span className="push-label-full">
+              {pushBusy ? 'Enabling…' : pushEnabled ? 'Push alerts on' : 'Enable Push Alerts'}
+            </span>
+            <span className="push-label-short">{pushBusy ? '…' : pushEnabled ? 'On' : 'Push'}</span>
+          </button>
+          <NotificationCenter notifications={notifications} />
+        </div>
+      }
     >
       <section className="welcome-row">
         <div>

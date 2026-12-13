@@ -26,6 +26,20 @@ CREATE TABLE IF NOT EXISTS users (
         ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS fcm_tokens (
+    id INT NOT NULL AUTO_INCREMENT,
+    user_id INT UNSIGNED NOT NULL,
+    token VARCHAR(512) NOT NULL,
+    route_id INT UNSIGNED NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_user_token (user_id, token),
+    KEY idx_fcm_tokens_route (route_id),
+    CONSTRAINT fk_fcm_tokens_user
+        FOREIGN KEY (user_id) REFERENCES users (id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS buses (
     id INT UNSIGNED NOT NULL AUTO_INCREMENT,
     bus_number VARCHAR(50) NOT NULL,
