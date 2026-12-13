@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 function formatNotificationTime(value) {
   if (!value) return 'Just now'
@@ -10,6 +11,17 @@ function formatNotificationTime(value) {
 
 function NotificationCenter({ notifications = [] }) {
   const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    if (!open) return undefined
+
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') setOpen(false)
+    }
+
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [open])
 
   return (
     <>
@@ -30,10 +42,12 @@ function NotificationCenter({ notifications = [] }) {
           </span>
         )}
       </button>
-      {open && (
+      {open && createPortal(
         <div className="drawer-backdrop" onClick={() => setOpen(false)}>
           <aside
             className="notification-drawer"
+            role="dialog"
+            aria-modal="true"
             aria-label="Notifications"
             onClick={(event) => event.stopPropagation()}
           >
@@ -72,7 +86,8 @@ function NotificationCenter({ notifications = [] }) {
             </div>
             <p className="drawer-footnote">Showing your latest updates</p>
           </aside>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   )
