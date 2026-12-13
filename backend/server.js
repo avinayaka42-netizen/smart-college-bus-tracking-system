@@ -198,6 +198,57 @@ app.patch(
   },
 );
 
+app.patch(
+  "/api/admin/users/:id/route",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const userId = Number(req.params.id);
+    const body = req.body ?? {};
+    const routeId = body.route_id ?? body.routeId;
+
+    if (!isPositiveInteger(userId)) {
+      return res.status(400).json({ error: "Invalid user id" });
+    }
+    if (!isPositiveInteger(routeId)) {
+      return res.status(400).json({ error: "A valid route_id is required" });
+    }
+
+    try {
+      const [routes] = await pool.execute(
+        "SELECT id FROM routes WHERE id = ?",
+        [routeId],
+      );
+      if (routes.length === 0) {
+        return res.status(404).json({ error: "Route not found" });
+      }
+
+      const [students] = await pool.execute(
+        "SELECT id FROM users WHERE id = ? AND role = 'student'",
+        [userId],
+      );
+      if (students.length === 0) {
+        return res.status(404).json({ error: "Student account not found" });
+      }
+
+      await pool.execute(
+        "UPDATE users SET route_id = ? WHERE id = ? AND role = 'student'",
+        [routeId, userId],
+      );
+      return res.json({
+        id: userId,
+        route_id: routeId,
+        message: "Route assigned successfully",
+      });
+    } catch (error) {
+      if (error.code === "ER_NO_REFERENCED_ROW_2") {
+        return res.status(404).json({ error: "Route not found" });
+      }
+      return next(error);
+    }
+  },
+);
+
 app.get(
   "/api/admin/buses",
   verifyJwt,
@@ -488,6 +539,44 @@ app.get(
   requireRole("driver"),
   async (req, res, next) => {
     try {
+      const requestedTripId = req.query.tripId ?? req.query.trip_id;
+      if (requestedTripId !== undefined) {
+        if (
+          typeof requestedTripId !== "string" ||
+          !/^\d+$/.test(requestedTripId) ||
+          !isPositiveInteger(Number(requestedTripId))
+        ) {
+          return res.status(400).json({ error: "Invalid trip id" });
+        }
+
+        const tripId = Number(requestedTripId);
+        const [matchingTrips] = await pool.execute(
+          `SELECT t.id, t.bus_id, b.bus_number, t.route_id, r.route_name,
+                  t.driver_id, t.status, t.started_at, t.reached_campus_at,
+                  t.delay_minutes
+           FROM trips t
+           JOIN buses b ON b.id = t.bus_id
+           JOIN routes r ON r.id = t.route_id
+           WHERE t.id = ? LIMIT 1`,
+          [tripId],
+        );
+        const trip = matchingTrips[0];
+        if (!trip) {
+          return res.status(404).json({ error: "Trip not found", trips: [] });
+        }
+        if (Number(trip.driver_id) !== req.user.id) {
+          return res.status(403).json({
+            error: "This trip is assigned to a different driver.",
+            trip_id: trip.id,
+            trips: [],
+          });
+        }
+        return res.json({
+          message: "Trip is assigned to this driver.",
+          trips: [trip],
+        });
+      }
+
       const [trips] = await pool.execute(
         `SELECT t.id, t.bus_id, b.bus_number, t.route_id, r.route_name,
                 t.status, t.started_at, t.reached_campus_at, t.delay_minutes
@@ -498,6 +587,9 @@ app.get(
          ORDER BY t.id DESC`,
         [req.user.id],
       );
+      if (trips.length === 0) {
+        return res.json({ trips: [], message: "No trips are assigned to this driver." });
+      }
       return res.json({ trips });
     } catch (error) {
       return next(error);
@@ -721,24 +813,64 @@ app.get(
   verifyJwt,
   requireRole("student", "admin"),
   async (req, res, next) => {
-    let routeId = req.user.route_id;
-    if (req.user.role === "admin" && req.query.route_id !== undefined) {
-      routeId = Number(req.query.route_id);
-      if (!isPositiveInteger(routeId)) {
-        return res.status(400).json({ error: "Invalid route_id" });
+    const requestedRouteId = req.query.routeId ?? req.query.route_id;
+    let routeId = null;
+    if (requestedRouteId !== undefined) {
+      if (
+        typeof requestedRouteId !== "string" ||
+        !/^\d+$/.test(requestedRouteId) ||
+        !isPositiveInteger(Number(requestedRouteId))
+      ) {
+        return res.status(400).json({ error: "Invalid routeId" });
       }
+      routeId = Number(requestedRouteId);
     }
 
     try {
-      if (routeId === null || routeId === undefined) {
+      if (routeId !== null) {
+        const [requestedRoutes] = await pool.execute(
+          "SELECT id FROM routes WHERE id = ?",
+          [routeId],
+        );
+        if (requestedRoutes.length === 0) routeId = null;
+      }
+
+      if (routeId === null) {
         const [users] = await pool.execute(
-          "SELECT route_id FROM users WHERE id = ?",
+          `SELECT route_id FROM users
+           WHERE id = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
           [req.user.id],
         );
-        routeId = users[0]?.route_id ?? null;
+        routeId = users[0]?.route_id ?? req.user.route_id ?? null;
+      }
+
+      if (isPositiveInteger(routeId)) {
+        const [routesForUser] = await pool.execute(
+          "SELECT id FROM routes WHERE id = ?",
+          [routeId],
+        );
+        if (routesForUser.length === 0) routeId = null;
+      }
+
+      if (!isPositiveInteger(routeId)) {
+        const [routes] = await pool.execute(
+          "SELECT id FROM routes ORDER BY id ASC LIMIT 1",
+        );
+        routeId = routes[0]?.id ?? null;
       }
       if (!isPositiveInteger(routeId)) {
-        return res.status(400).json({ error: "No route is assigned to this account" });
+        return res.status(200).json({
+          route_id: null,
+          trip: null,
+          live_location: null,
+          stale_gps: true,
+          stops: [],
+          boarding: null,
+          estimated_campus_reaching_at: null,
+          message: "No route assigned yet",
+        });
       }
 
       const [trips] = await pool.execute(

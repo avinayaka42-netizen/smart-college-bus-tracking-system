@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import api, { getErrorMessage } from '../api'
+import api, { clearSession, getErrorMessage } from '../api'
 
 function AuthPage({ mode, onAuthenticated }) {
   const isRegister = mode === 'register'
@@ -55,6 +55,7 @@ function AuthPage({ mode, onAuthenticated }) {
         setForm({ name: '', email: '', password: '' })
         setRouteId('')
       } else {
+        clearSession()
         const { data } = await api.post('/api/auth/login', {
           email: form.email,
           password: form.password,

@@ -2,7 +2,7 @@ import { lazy, Suspense, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { ToastContainer } from 'react-toastify'
 import 'react-toastify/dist/ReactToastify.css'
-import { TOKEN_KEY, USER_KEY } from './api'
+import { clearSession, TOKEN_KEY, USER_KEY } from './api'
 import AuthPage from './pages/AuthPage'
 import './App.css'
 
@@ -17,14 +17,12 @@ function readStoredUser() {
       !localStorage.getItem(TOKEN_KEY) ||
       !['student', 'driver', 'admin'].includes(user?.role)
     ) {
-      localStorage.removeItem(TOKEN_KEY)
-      localStorage.removeItem(USER_KEY)
+      clearSession()
       return null
     }
     return user
   } catch {
-    localStorage.removeItem(TOKEN_KEY)
-    localStorage.removeItem(USER_KEY)
+    clearSession()
     return null
   }
 }
@@ -43,14 +41,14 @@ function AppRoutes() {
   const [user, setUser] = useState(readStoredUser)
 
   function handleAuthenticated(token, nextUser) {
+    clearSession()
     localStorage.setItem(TOKEN_KEY, token)
     localStorage.setItem(USER_KEY, JSON.stringify(nextUser))
     setUser(nextUser)
   }
 
   function handleLogout() {
-    localStorage.removeItem(TOKEN_KEY)
-    localStorage.removeItem(USER_KEY)
+    clearSession()
     setUser(null)
   }
 
