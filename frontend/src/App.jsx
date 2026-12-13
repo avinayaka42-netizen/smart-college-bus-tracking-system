@@ -12,9 +12,9 @@ const StudentDashboard = lazy(() => import('./pages/StudentDashboard'))
 
 function readStoredUser() {
   try {
-    const user = JSON.parse(localStorage.getItem(USER_KEY) || 'null')
+    const user = JSON.parse(sessionStorage.getItem(USER_KEY) || 'null')
     if (
-      !localStorage.getItem(TOKEN_KEY) ||
+      !sessionStorage.getItem(TOKEN_KEY) ||
       !['student', 'driver', 'admin'].includes(user?.role)
     ) {
       clearSession()
@@ -42,8 +42,8 @@ function AppRoutes() {
 
   function handleAuthenticated(token, nextUser) {
     clearSession()
-    localStorage.setItem(TOKEN_KEY, token)
-    localStorage.setItem(USER_KEY, JSON.stringify(nextUser))
+    sessionStorage.setItem(TOKEN_KEY, token)
+    sessionStorage.setItem(USER_KEY, JSON.stringify(nextUser))
     setUser(nextUser)
   }
 

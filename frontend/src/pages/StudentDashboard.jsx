@@ -4,7 +4,7 @@ import L from 'leaflet'
 import { QRCodeSVG } from 'qrcode.react'
 import { toast } from 'react-toastify'
 import 'leaflet/dist/leaflet.css'
-import api, { getErrorMessage } from '../api'
+import api, { API_AUTH_FAILURE_EVENT, getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
 import NotificationCenter from '../components/NotificationCenter'
 import {
@@ -76,6 +76,7 @@ function StudentDashboard({ user, onLogout }) {
 
   useEffect(() => {
     let active = true
+    let intervalId
 
     async function refreshTracking() {
       try {
@@ -112,15 +113,22 @@ function StudentDashboard({ user, onLogout }) {
     }
 
     const refresh = () => {
+      if (!active) return
       refreshTracking()
       refreshNotifications()
     }
 
-    refresh()
-    const intervalId = window.setInterval(refresh, 5000)
-    return () => {
+    function stopPolling() {
       active = false
-      window.clearInterval(intervalId)
+      if (intervalId !== undefined) window.clearInterval(intervalId)
+    }
+
+    window.addEventListener(API_AUTH_FAILURE_EVENT, stopPolling)
+    refresh()
+    intervalId = window.setInterval(refresh, 5000)
+    return () => {
+      window.removeEventListener(API_AUTH_FAILURE_EVENT, stopPolling)
+      stopPolling()
     }
   }, [])
 

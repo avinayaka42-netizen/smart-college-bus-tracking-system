@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Html5Qrcode } from 'html5-qrcode'
 import { toast } from 'react-toastify'
-import api, { getErrorMessage } from '../api'
+import api, { API_AUTH_FAILURE_EVENT, getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
 
 const demoPosition = { latitude: 15.147, longitude: 76.9239 }
@@ -49,11 +49,19 @@ function DriverDashboard({ user, onLogout }) {
   }, [])
 
   useEffect(() => {
-    const timerId = window.setTimeout(refreshTrips, 0)
-    const intervalId = window.setInterval(refreshTrips, 15000)
+    let timerId
+    let intervalId
+    function stopPolling() {
+      if (timerId !== undefined) window.clearTimeout(timerId)
+      if (intervalId !== undefined) window.clearInterval(intervalId)
+    }
+
+    window.addEventListener(API_AUTH_FAILURE_EVENT, stopPolling)
+    timerId = window.setTimeout(refreshTrips, 0)
+    intervalId = window.setInterval(refreshTrips, 15000)
     return () => {
-      window.clearTimeout(timerId)
-      window.clearInterval(intervalId)
+      window.removeEventListener(API_AUTH_FAILURE_EVENT, stopPolling)
+      stopPolling()
     }
   }, [refreshTrips])
 
@@ -109,7 +117,16 @@ function DriverDashboard({ user, onLogout }) {
       { enableHighAccuracy: true, maximumAge: 2000, timeout: 15000 },
     )
 
-    return () => navigator.geolocation.clearWatch(watchId)
+    function stopWatching() {
+      navigator.geolocation.clearWatch(watchId)
+      setSharing(false)
+    }
+
+    window.addEventListener(API_AUTH_FAILURE_EVENT, stopWatching)
+    return () => {
+      window.removeEventListener(API_AUTH_FAILURE_EVENT, stopWatching)
+      navigator.geolocation.clearWatch(watchId)
+    }
   }, [activeTripId, activeTripStatus, sharing])
 
   function toggleGpsSharing() {
