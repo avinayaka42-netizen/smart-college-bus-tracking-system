@@ -24,12 +24,19 @@ export function verifyJwt(req, res, next) {
       typeof payload !== "object" ||
       !Number.isSafeInteger(userId) ||
       userId < 1 ||
+      (payload.route_id !== undefined &&
+        payload.route_id !== null &&
+        (!Number.isSafeInteger(payload.route_id) || payload.route_id < 1)) ||
       !validRoles.has(payload.role)
     ) {
       return res.status(401).json({ error: "Invalid authentication token" });
     }
 
-    req.user = { id: userId, role: payload.role };
+    req.user = {
+      id: userId,
+      role: payload.role,
+      route_id: payload.route_id ?? null,
+    };
     return next();
   } catch {
     return res.status(401).json({ error: "Invalid or expired authentication token" });

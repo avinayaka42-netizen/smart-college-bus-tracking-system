@@ -4,12 +4,46 @@ import cors from "cors";
 import express from "express";
 import jwt from "jsonwebtoken";
 import pool from "./db.js";
+import { DEFAULT_BUS_SPEED_KMPH, haversineDistanceKm } from "./geo.js";
 import { requireRole, verifyJwt } from "./middleware/auth.js";
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
 const allowedRoles = new Set(["student", "driver"]);
 const allowedStatuses = new Set(["pending", "approved", "rejected"]);
+
+function isPositiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function isCoordinatePair(latitude, longitude) {
+  return (
+    typeof latitude === "number" &&
+    Number.isFinite(latitude) &&
+    latitude >= -90 &&
+    latitude <= 90 &&
+    typeof longitude === "number" &&
+    Number.isFinite(longitude) &&
+    longitude >= -180 &&
+    longitude <= 180
+  );
+}
+
+function plannedTimeAsIso(time) {
+  if (!time) return null;
+  const [hours, minutes, seconds = 0] = String(time).split(":").map(Number);
+  if (
+    !Number.isInteger(hours) ||
+    !Number.isInteger(minutes) ||
+    !Number.isInteger(seconds)
+  ) {
+    return null;
+  }
+
+  const date = new Date();
+  date.setHours(hours, minutes, seconds, 0);
+  return date.toISOString();
+}
 
 app.use(cors());
 app.use(express.json());
@@ -91,7 +125,7 @@ app.post("/api/auth/login", async (req, res, next) => {
     }
 
     const token = jwt.sign(
-      { role: user.role },
+      { role: user.role, route_id: user.route_id },
       process.env.JWT_SECRET,
       { subject: String(user.id), expiresIn: "1d" },
     );
@@ -158,6 +192,666 @@ app.patch(
       }
 
       return res.json({ id: userId, status });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/admin/buses",
+  verifyJwt,
+  requireRole("admin"),
+  async (_req, res, next) => {
+    try {
+      const [buses] = await pool.execute(
+        "SELECT id, bus_number, capacity, status FROM buses ORDER BY id",
+      );
+      return res.json({ buses });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.post(
+  "/api/admin/buses",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const { bus_number: busNumber, capacity, status = "active" } = req.body ?? {};
+    const normalizedBusNumber =
+      typeof busNumber === "string" ? busNumber.trim() : "";
+
+    if (
+      !normalizedBusNumber ||
+      normalizedBusNumber.length > 50 ||
+      !Number.isInteger(capacity) ||
+      capacity < 1 ||
+      capacity > 65535 ||
+      typeof status !== "string" ||
+      !status.trim() ||
+      status.trim().length > 32
+    ) {
+      return res.status(400).json({ error: "Invalid bus details" });
+    }
+
+    try {
+      const [result] = await pool.execute(
+        "INSERT INTO buses (bus_number, capacity, status) VALUES (?, ?, ?)",
+        [normalizedBusNumber, capacity, status.trim()],
+      );
+      return res.status(201).json({
+        id: result.insertId,
+        bus_number: normalizedBusNumber,
+        capacity,
+        status: status.trim(),
+      });
+    } catch (error) {
+      if (error.code === "ER_DUP_ENTRY") {
+        return res.status(409).json({ error: "Bus number already exists" });
+      }
+      return next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/admin/routes",
+  verifyJwt,
+  requireRole("admin"),
+  async (_req, res, next) => {
+    try {
+      const [routes] = await pool.execute(
+        "SELECT id, route_name, depot_name, campus_name FROM routes ORDER BY id",
+      );
+      return res.json({ routes });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.post(
+  "/api/admin/routes",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const { route_name: routeName, depot_name: depotName, campus_name: campusName } =
+      req.body ?? {};
+    const routeDetails = [routeName, depotName, campusName].map((value) =>
+      typeof value === "string" ? value.trim() : "",
+    );
+
+    if (
+      routeDetails.some((value) => !value || value.length > 150)
+    ) {
+      return res.status(400).json({ error: "Invalid route details" });
+    }
+
+    try {
+      const [result] = await pool.execute(
+        `INSERT INTO routes (route_name, depot_name, campus_name)
+         VALUES (?, ?, ?)`,
+        routeDetails,
+      );
+      return res.status(201).json({
+        id: result.insertId,
+        route_name: routeDetails[0],
+        depot_name: routeDetails[1],
+        campus_name: routeDetails[2],
+      });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/admin/routes/:routeId/stops",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const routeId = Number(req.params.routeId);
+    if (!isPositiveInteger(routeId)) {
+      return res.status(400).json({ error: "Invalid route id" });
+    }
+
+    try {
+      const [routes] = await pool.execute(
+        "SELECT id FROM routes WHERE id = ?",
+        [routeId],
+      );
+      if (routes.length === 0) {
+        return res.status(404).json({ error: "Route not found" });
+      }
+
+      const [stops] = await pool.execute(
+        `SELECT id, route_id, stop_name, stop_order, latitude, longitude,
+                planned_arrival_time
+         FROM route_stops WHERE route_id = ? ORDER BY stop_order`,
+        [routeId],
+      );
+      return res.json({ stops });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.post(
+  "/api/admin/routes/:routeId/stops",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const routeId = Number(req.params.routeId);
+    const {
+      stop_name: stopName,
+      stop_order: stopOrder,
+      latitude,
+      longitude,
+      planned_arrival_time: plannedArrivalTime,
+    } = req.body ?? {};
+    const normalizedStopName = typeof stopName === "string" ? stopName.trim() : "";
+    const normalizedArrivalTime =
+      typeof plannedArrivalTime === "string" ? plannedArrivalTime.trim() : "";
+
+    if (
+      !isPositiveInteger(routeId) ||
+      !normalizedStopName ||
+      normalizedStopName.length > 150 ||
+      !Number.isInteger(stopOrder) ||
+      stopOrder < 1 ||
+      stopOrder > 65535 ||
+      !isCoordinatePair(latitude, longitude) ||
+      !/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(normalizedArrivalTime)
+    ) {
+      return res.status(400).json({ error: "Invalid stop details" });
+    }
+
+    try {
+      const [result] = await pool.execute(
+        `INSERT INTO route_stops
+           (route_id, stop_name, stop_order, latitude, longitude, planned_arrival_time)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          routeId,
+          normalizedStopName,
+          stopOrder,
+          latitude,
+          longitude,
+          normalizedArrivalTime.length === 5
+            ? `${normalizedArrivalTime}:00`
+            : normalizedArrivalTime,
+        ],
+      );
+      return res.status(201).json({
+        id: result.insertId,
+        route_id: routeId,
+        stop_name: normalizedStopName,
+        stop_order: stopOrder,
+        latitude,
+        longitude,
+        planned_arrival_time:
+          normalizedArrivalTime.length === 5
+            ? `${normalizedArrivalTime}:00`
+            : normalizedArrivalTime,
+      });
+    } catch (error) {
+      if (error.code === "ER_DUP_ENTRY") {
+        return res.status(409).json({ error: "That stop order is already in use" });
+      }
+      if (error.code === "ER_NO_REFERENCED_ROW_2") {
+        return res.status(404).json({ error: "Route not found" });
+      }
+      return next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/admin/trips",
+  verifyJwt,
+  requireRole("admin"),
+  async (_req, res, next) => {
+    try {
+      const [trips] = await pool.execute(
+        `SELECT t.id, t.bus_id, b.bus_number, t.route_id, r.route_name,
+                t.driver_id, u.name AS driver_name, t.status, t.started_at,
+                t.reached_campus_at, t.delay_minutes
+         FROM trips t
+         JOIN buses b ON b.id = t.bus_id
+         JOIN routes r ON r.id = t.route_id
+         JOIN users u ON u.id = t.driver_id
+         ORDER BY t.id DESC`,
+      );
+      return res.json({ trips });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.post(
+  "/api/admin/trips",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const {
+      bus_id: busId,
+      route_id: routeId,
+      driver_id: driverId,
+    } = req.body ?? {};
+
+    if (
+      !isPositiveInteger(busId) ||
+      !isPositiveInteger(routeId) ||
+      !isPositiveInteger(driverId)
+    ) {
+      return res.status(400).json({ error: "Valid bus_id, route_id, and driver_id are required" });
+    }
+
+    try {
+      const [drivers] = await pool.execute(
+        `SELECT id FROM users
+         WHERE id = ? AND role = 'driver' AND status = 'approved'`,
+        [driverId],
+      );
+      if (drivers.length === 0) {
+        return res.status(400).json({ error: "An approved driver account is required" });
+      }
+
+      const [result] = await pool.execute(
+        `INSERT INTO trips (bus_id, route_id, driver_id)
+         VALUES (?, ?, ?)`,
+        [busId, routeId, driverId],
+      );
+      return res.status(201).json({
+        id: result.insertId,
+        bus_id: busId,
+        route_id: routeId,
+        driver_id: driverId,
+        status: "scheduled",
+      });
+    } catch (error) {
+      if (error.code === "ER_NO_REFERENCED_ROW_2") {
+        return res.status(400).json({ error: "The selected bus or route does not exist" });
+      }
+      return next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/driver/trips",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    try {
+      const [trips] = await pool.execute(
+        `SELECT t.id, t.bus_id, b.bus_number, t.route_id, r.route_name,
+                t.status, t.started_at, t.reached_campus_at, t.delay_minutes
+         FROM trips t
+         JOIN buses b ON b.id = t.bus_id
+         JOIN routes r ON r.id = t.route_id
+         WHERE t.driver_id = ?
+         ORDER BY t.id DESC`,
+        [req.user.id],
+      );
+      return res.json({ trips });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+async function transitionDriverTrip({
+  tripId,
+  driverId,
+  expectedStatus,
+  newStatus,
+  timestampColumn,
+  notificationTitle,
+  notificationType,
+}) {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [trips] = await connection.execute(
+      "SELECT id, route_id, status FROM trips WHERE id = ? AND driver_id = ? FOR UPDATE",
+      [tripId, driverId],
+    );
+    const trip = trips[0];
+    if (!trip) {
+      await connection.rollback();
+      return { error: "Trip not found", statusCode: 404 };
+    }
+    if (trip.status !== expectedStatus) {
+      await connection.rollback();
+      return {
+        error: `Trip must be ${expectedStatus} before it can be ${newStatus}`,
+        statusCode: 409,
+      };
+    }
+
+    await connection.execute(
+      `UPDATE trips SET status = ?, ${timestampColumn} = NOW() WHERE id = ?`,
+      [newStatus, tripId],
+    );
+    await connection.execute(
+      `INSERT INTO notifications (route_id, title, message, type)
+       VALUES (?, ?, ?, ?)`,
+      [
+        trip.route_id,
+        notificationTitle,
+        `Trip ${tripId} has ${newStatus}.`,
+        notificationType,
+      ],
+    );
+    await connection.commit();
+    return { trip_id: tripId, status: newStatus };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+app.post(
+  "/api/driver/trips/:tripId/start",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    const tripId = Number(req.params.tripId);
+    if (!isPositiveInteger(tripId)) {
+      return res.status(400).json({ error: "Invalid trip id" });
+    }
+
+    try {
+      const result = await transitionDriverTrip({
+        tripId,
+        driverId: req.user.id,
+        expectedStatus: "scheduled",
+        newStatus: "active",
+        timestampColumn: "started_at",
+        notificationTitle: "Trip started",
+        notificationType: "trip_started",
+      });
+      if (result.error) {
+        return res.status(result.statusCode).json({ error: result.error });
+      }
+      return res.json(result);
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.post(
+  "/api/driver/trips/:tripId/location",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    const tripId = Number(req.params.tripId);
+    const { latitude, longitude, speed_kmph: speedKmph = null } = req.body ?? {};
+
+    if (
+      !isPositiveInteger(tripId) ||
+      !isCoordinatePair(latitude, longitude) ||
+      (speedKmph !== null &&
+        (typeof speedKmph !== "number" ||
+          !Number.isFinite(speedKmph) ||
+          speedKmph < 0 ||
+          speedKmph > 9999.99))
+    ) {
+      return res.status(400).json({ error: "Invalid trip location details" });
+    }
+
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [trips] = await connection.execute(
+        "SELECT id, route_id, status FROM trips WHERE id = ? AND driver_id = ? FOR UPDATE",
+        [tripId, req.user.id],
+      );
+      const trip = trips[0];
+      if (!trip) {
+        await connection.rollback();
+        return res.status(404).json({ error: "Trip not found" });
+      }
+      if (trip.status !== "active") {
+        await connection.rollback();
+        return res.status(409).json({ error: "Trip must be active to upload location" });
+      }
+
+      const [result] = await connection.execute(
+        `INSERT INTO live_locations
+           (trip_id, latitude, longitude, speed_kmph, recorded_at)
+         VALUES (?, ?, ?, ?, NOW())`,
+        [tripId, latitude, longitude, speedKmph],
+      );
+      const [stops] = await connection.execute(
+        `SELECT id, stop_name, latitude, longitude
+         FROM route_stops WHERE route_id = ? ORDER BY stop_order`,
+        [trip.route_id],
+      );
+      const nearbyStop = stops
+        .map((stop) => ({
+          ...stop,
+          distance_km: haversineDistanceKm(
+            latitude,
+            longitude,
+            Number(stop.latitude),
+            Number(stop.longitude),
+          ),
+        }))
+        .filter((stop) => stop.distance_km <= 0.5)
+        .sort((first, second) => first.distance_km - second.distance_km)[0];
+
+      if (nearbyStop) {
+        await connection.execute(
+          `INSERT INTO notifications (route_id, title, message, type)
+           VALUES (?, ?, ?, 'stop_approach')`,
+          [
+            trip.route_id,
+            `Bus approaching ${nearbyStop.stop_name}`,
+            `Trip ${tripId} is within 500 m of ${nearbyStop.stop_name}.`,
+          ],
+        );
+      }
+
+      const [locations] = await connection.execute(
+        `SELECT id, trip_id, latitude, longitude, speed_kmph, recorded_at
+         FROM live_locations WHERE id = ?`,
+        [result.insertId],
+      );
+      await connection.commit();
+      return res.status(201).json({
+        location: locations[0],
+        nearby_stop: nearbyStop
+          ? {
+              id: nearbyStop.id,
+              stop_name: nearbyStop.stop_name,
+              distance_km: nearbyStop.distance_km,
+            }
+          : null,
+      });
+    } catch (error) {
+      await connection.rollback();
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);
+
+app.post(
+  "/api/driver/trips/:tripId/complete",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    const tripId = Number(req.params.tripId);
+    if (!isPositiveInteger(tripId)) {
+      return res.status(400).json({ error: "Invalid trip id" });
+    }
+
+    try {
+      const result = await transitionDriverTrip({
+        tripId,
+        driverId: req.user.id,
+        expectedStatus: "active",
+        newStatus: "completed",
+        timestampColumn: "reached_campus_at",
+        notificationTitle: "Bus reached campus",
+        notificationType: "campus_reached",
+      });
+      if (result.error) {
+        return res.status(result.statusCode).json({ error: result.error });
+      }
+      return res.json(result);
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/student/tracking",
+  verifyJwt,
+  requireRole("student", "admin"),
+  async (req, res, next) => {
+    let routeId = req.user.route_id;
+    if (req.user.role === "admin" && req.query.route_id !== undefined) {
+      routeId = Number(req.query.route_id);
+      if (!isPositiveInteger(routeId)) {
+        return res.status(400).json({ error: "Invalid route_id" });
+      }
+    }
+
+    try {
+      if (routeId === null || routeId === undefined) {
+        const [users] = await pool.execute(
+          "SELECT route_id FROM users WHERE id = ?",
+          [req.user.id],
+        );
+        routeId = users[0]?.route_id ?? null;
+      }
+      if (!isPositiveInteger(routeId)) {
+        return res.status(400).json({ error: "No route is assigned to this account" });
+      }
+
+      const [trips] = await pool.execute(
+        `SELECT t.id, t.bus_id, b.bus_number, t.route_id, r.route_name,
+                r.campus_name, t.driver_id, t.status, t.started_at,
+                t.reached_campus_at, t.delay_minutes,
+                l.id AS location_id, l.latitude AS location_latitude,
+                l.longitude AS location_longitude, l.speed_kmph,
+                l.recorded_at AS location_recorded_at
+         FROM trips t
+         JOIN buses b ON b.id = t.bus_id
+         JOIN routes r ON r.id = t.route_id
+         LEFT JOIN live_locations l
+           ON l.id = (
+             SELECT latest.id FROM live_locations latest
+             WHERE latest.trip_id = t.id
+             ORDER BY latest.recorded_at DESC, latest.id DESC
+             LIMIT 1
+           )
+         WHERE t.route_id = ?
+         ORDER BY (t.status = 'active') DESC, t.id DESC
+         LIMIT 1`,
+        [routeId],
+      );
+      const trip = trips[0] ?? null;
+      const [stops] = await pool.execute(
+        `SELECT id, route_id, stop_name, stop_order, latitude, longitude,
+                planned_arrival_time
+         FROM route_stops WHERE route_id = ? ORDER BY stop_order`,
+        [routeId],
+      );
+
+      const liveLocation =
+        trip?.location_id === null || trip?.location_id === undefined
+          ? null
+          : {
+              latitude: Number(trip.location_latitude),
+              longitude: Number(trip.location_longitude),
+              speed_kmph:
+                trip.speed_kmph === null ? null : Number(trip.speed_kmph),
+              recorded_at: trip.location_recorded_at,
+            };
+      const recordedAt = liveLocation
+        ? new Date(liveLocation.recorded_at).getTime()
+        : NaN;
+      const staleGps =
+        !Number.isFinite(recordedAt) || Date.now() - recordedAt > 60_000;
+      const etaSpeed =
+        liveLocation?.speed_kmph && liveLocation.speed_kmph > 0
+          ? liveLocation.speed_kmph
+          : DEFAULT_BUS_SPEED_KMPH;
+      const trackedStops = stops.map((stop) => {
+        if (!liveLocation) {
+          return {
+            ...stop,
+            live_eta_minutes: null,
+            estimated_arrival_at: plannedTimeAsIso(stop.planned_arrival_time),
+          };
+        }
+
+        const distanceKm = haversineDistanceKm(
+          liveLocation.latitude,
+          liveLocation.longitude,
+          Number(stop.latitude),
+          Number(stop.longitude),
+        );
+        const etaMinutes = Math.ceil((distanceKm / etaSpeed) * 60);
+        return {
+          ...stop,
+          distance_km: distanceKm,
+          live_eta_minutes: etaMinutes,
+          estimated_arrival_at: new Date(
+            Date.now() + etaMinutes * 60_000,
+          ).toISOString(),
+        };
+      });
+      const campusStop = trackedStops[trackedStops.length - 1] ?? null;
+
+      let boarding = null;
+      if (trip && req.user.role === "student") {
+        const [boardingLogs] = await pool.execute(
+          `SELECT stop_id, boarded_at, method
+           FROM boarding_logs
+           WHERE trip_id = ? AND student_id = ?
+           ORDER BY boarded_at DESC, id DESC
+           LIMIT 1`,
+          [trip.id, req.user.id],
+        );
+        boarding = boardingLogs[0] ?? null;
+      }
+
+      return res.json({
+        route_id: routeId,
+        trip: trip
+          ? {
+              id: trip.id,
+              bus_id: trip.bus_id,
+              bus_number: trip.bus_number,
+              route_id: trip.route_id,
+              route_name: trip.route_name,
+              driver_id: trip.driver_id,
+              status: trip.status,
+              started_at: trip.started_at,
+              reached_campus_at: trip.reached_campus_at,
+              delay_minutes: trip.delay_minutes,
+            }
+          : null,
+        live_location: liveLocation,
+        stale_gps: staleGps,
+        stops: trackedStops,
+        boarding,
+        estimated_campus_reaching_at: campusStop?.estimated_arrival_at ?? null,
+      });
     } catch (error) {
       return next(error);
     }
