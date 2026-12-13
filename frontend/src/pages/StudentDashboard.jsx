@@ -241,7 +241,12 @@ function StudentDashboard({ user, onLogout }) {
             </span>
             <span className="push-label-short">{pushBusy ? '…' : pushEnabled ? 'On' : 'Push'}</span>
           </button>
-          <NotificationCenter notifications={notifications} />
+          <NotificationCenter
+            key={`${user.role}:${user.id}`}
+            notifications={notifications}
+            userId={user.id}
+            userRole={user.role}
+          />
         </div>
       }
     >
