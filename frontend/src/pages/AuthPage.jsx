@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import api, { clearSession, getErrorMessage } from '../api'
+import InstallAppButton from '../components/InstallAppButton'
 
 function AuthPage({ mode, onAuthenticated }) {
   const isRegister = mode === 'register'
@@ -125,6 +126,9 @@ function AuthPage({ mode, onAuthenticated }) {
 
       <section className="auth-panel">
         <div className="auth-panel-inner">
+          <div className="auth-panel-toolbar">
+            <InstallAppButton />
+          </div>
           <div className="auth-mobile-brand">
             <span className="brand-mark" aria-hidden="true">
               <svg viewBox="0 0 32 32" fill="none">

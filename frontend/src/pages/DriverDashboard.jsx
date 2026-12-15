@@ -3,6 +3,7 @@ import { Html5Qrcode } from 'html5-qrcode'
 import { toast } from 'react-toastify'
 import api, { API_AUTH_FAILURE_EVENT, getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
+import InstallAppButton from '../components/InstallAppButton'
 
 const demoPosition = { latitude: 15.147, longitude: 76.9239 }
 
@@ -335,7 +336,11 @@ function DriverDashboard({ user, onLogout }) {
   const canOperate = selectedTrip?.status === 'active'
 
   return (
-    <DashboardLayout user={user} onLogout={onLogout}>
+    <DashboardLayout
+      user={user}
+      onLogout={onLogout}
+      headerAction={<InstallAppButton />}
+    >
       <section className="welcome-row">
         <div>
           <span className="eyebrow">DRIVER OPERATIONS</span>

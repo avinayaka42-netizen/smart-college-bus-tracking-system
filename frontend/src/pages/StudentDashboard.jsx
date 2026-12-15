@@ -6,6 +6,7 @@ import { toast } from 'react-toastify'
 import 'leaflet/dist/leaflet.css'
 import api, { API_AUTH_FAILURE_EVENT, getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
+import InstallAppButton from '../components/InstallAppButton'
 import NotificationCenter from '../components/NotificationCenter'
 import {
   isFirebasePushConfigured,
@@ -229,6 +230,7 @@ function StudentDashboard({ user, onLogout }) {
       onLogout={onLogout}
       headerAction={
         <div className="student-header-actions">
+          <InstallAppButton />
           <button
             className="button button--outline button--small"
             disabled={pushBusy || pushEnabled}

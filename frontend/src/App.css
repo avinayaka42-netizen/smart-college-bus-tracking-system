@@ -80,6 +80,17 @@
   gap: 9px;
 }
 
+.install-app-button {
+  white-space: nowrap;
+}
+
+.auth-panel-toolbar {
+  min-height: 34px;
+  margin-bottom: 12px;
+  display: flex;
+  justify-content: flex-end;
+}
+
 .push-label-short {
   display: none;
 }

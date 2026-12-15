@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'react-toastify'
 import api, { getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
+import InstallAppButton from '../components/InstallAppButton'
 
 const emptyBus = { bus_number: '', capacity: '', status: 'active' }
 const emptyRoute = { route_name: '', depot_name: '', campus_name: '' }
@@ -192,7 +193,11 @@ function AdminDashboard({ user, onLogout }) {
   const drivers = approvedUsers.filter((item) => item.role === 'driver')
 
   return (
-    <DashboardLayout user={user} onLogout={onLogout}>
+    <DashboardLayout
+      user={user}
+      onLogout={onLogout}
+      headerAction={<InstallAppButton />}
+    >
       <section className="welcome-row">
         <div>
           <span className="eyebrow">FLEET OVERVIEW</span>

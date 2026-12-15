@@ -14,12 +14,17 @@ const firebaseConfig = {
 export const isFirebasePushConfigured = Boolean(apiKey && vapidKey)
 const firebaseApp = isFirebasePushConfigured ? initializeApp(firebaseConfig) : null
 
-function serviceWorkerUrl() {
+export function serviceWorkerUrl() {
   const url = new URL('/firebase-messaging-sw.js', window.location.origin)
   Object.entries(firebaseConfig).forEach(([key, value]) => {
     if (value) url.searchParams.set(key, value)
   })
   return url
+}
+
+export async function registerMessagingServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null
+  return navigator.serviceWorker.register(serviceWorkerUrl().toString())
 }
 
 export async function requestFirebasePushToken() {
@@ -39,7 +44,7 @@ export async function requestFirebasePushToken() {
   }
 
   const messaging = getMessaging(firebaseApp)
-  const registration = await navigator.serviceWorker.register(serviceWorkerUrl().toString())
+  const registration = await registerMessagingServiceWorker()
   const token = await getToken(messaging, {
     vapidKey,
     serviceWorkerRegistration: registration,
