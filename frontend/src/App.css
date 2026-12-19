@@ -363,6 +363,48 @@
   transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease;
 }
 
+.password-input-wrap {
+  position: relative;
+  display: block;
+  width: 100%;
+}
+
+.field .password-input-wrap input.password-input {
+  padding-right: 43px;
+}
+
+.password-input-toggle {
+  position: absolute;
+  top: 50%;
+  right: 7px;
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  display: grid;
+  place-items: center;
+  transform: translateY(-50%);
+  color: #788b82;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.password-input-toggle:hover,
+.password-input-toggle:focus-visible {
+  color: var(--green);
+  background: #edf5f0;
+  outline: none;
+}
+
+.password-input-toggle svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .field textarea {
   min-height: 92px;
   resize: vertical;
@@ -666,6 +708,34 @@
   width: min(100%, 410px);
 }
 
+.auth-page--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.auth-panel--single {
+  width: 100%;
+}
+
+.auth-panel--single .auth-panel-inner {
+  width: min(100%, 430px);
+}
+
+.auth-forgot-link {
+  margin-top: -7px;
+  text-align: right;
+  font-size: 10px;
+}
+
+.auth-forgot-link a {
+  color: var(--green);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.auth-forgot-link a:hover {
+  text-decoration: underline;
+}
+
 .auth-mobile-brand {
   display: none;
 }
@@ -907,6 +977,15 @@
   background: #e9f5ed;
 }
 
+.pass-status--expired {
+  color: #9a5c4a;
+  background: #fbefeb;
+}
+
+.pass-status--expired > span {
+  background: #ca806b;
+}
+
 .map-frame {
   height: 365px;
   position: relative;
@@ -1047,6 +1126,26 @@
 
 .qr-owner small {
   color: #929e98;
+  font-size: 8px;
+}
+
+.qr-action-row {
+  display: flex;
+  gap: 8px;
+}
+
+.qr-action-row .button {
+  min-width: 0;
+  flex: 1;
+}
+
+.qr-token-field {
+  margin-top: 13px;
+}
+
+.qr-token-field textarea {
+  min-height: 57px;
+  overflow-wrap: anywhere;
   font-size: 8px;
 }
 
@@ -1204,6 +1303,15 @@
   font-size: 8px;
 }
 
+.timeline-eta .eta-meta {
+  max-width: 120px;
+  color: #84958b;
+  font-size: 7px;
+  line-height: 1.25;
+  text-align: right;
+  white-space: normal;
+}
+
 .campus-arrival-strip {
   min-height: 60px;
   margin-top: 6px;
@@ -1316,6 +1424,67 @@
 .camera-scan-view video {
   display: block;
   max-width: 100%;
+}
+
+.boarding-roster {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #edf1ee;
+}
+
+.boarding-roster-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.boarding-roster-heading > strong {
+  color: #42564b;
+  font-size: 10px;
+}
+
+.boarding-roster-list {
+  display: grid;
+}
+
+.boarding-roster-row {
+  min-width: 0;
+  min-height: 48px;
+  padding: 7px 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border-bottom: 1px solid #f1f4f2;
+}
+
+.boarding-roster-row > span:nth-child(2) {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 3px;
+}
+
+.boarding-roster-row strong {
+  overflow: hidden;
+  color: #42564b;
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.boarding-roster-row small,
+.boarding-roster-row time {
+  overflow: hidden;
+  color: #94a099;
+  font-size: 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.boarding-roster-row time {
+  flex: 0 0 auto;
 }
 
 .notification-count {

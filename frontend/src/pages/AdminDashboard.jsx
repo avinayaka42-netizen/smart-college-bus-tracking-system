@@ -13,6 +13,9 @@ function AdminDashboard({ user, onLogout }) {
   const [buses, setBuses] = useState([])
   const [routes, setRoutes] = useState([])
   const [trips, setTrips] = useState([])
+  const [boardingTripId, setBoardingTripId] = useState('')
+  const [tripBoardings, setTripBoardings] = useState([])
+  const [boardingCount, setBoardingCount] = useState(0)
   const [stops, setStops] = useState([])
   const [selectedRouteId, setSelectedRouteId] = useState('')
   const [loading, setLoading] = useState(true)
@@ -43,6 +46,12 @@ function AdminDashboard({ user, onLogout }) {
       setBuses(busData.data.buses || [])
       setRoutes(routeData.data.routes || [])
       setTrips(tripData.data.trips || [])
+      setBoardingTripId((current) => {
+        if (current && tripData.data.trips?.some((trip) => String(trip.id) === String(current))) {
+          return current
+        }
+        return tripData.data.trips?.[0] ? String(tripData.data.trips[0].id) : ''
+      })
       setSelectedRouteId((current) => {
         if (current && routeData.data.routes?.some((route) => String(route.id) === String(current))) {
           return current
@@ -55,6 +64,21 @@ function AdminDashboard({ user, onLogout }) {
       setLoading(false)
     }
   }, [])
+
+  const loadTripBoardings = useCallback(async (tripId = boardingTripId) => {
+    if (!tripId) {
+      setTripBoardings([])
+      setBoardingCount(0)
+      return
+    }
+    try {
+      const { data } = await api.get(`/api/trips/${tripId}/boarding-logs`)
+      setTripBoardings(data.students || [])
+      setBoardingCount(data.totalBoarded || 0)
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not load boarding records for this trip.'))
+    }
+  }, [boardingTripId])
 
   const loadStops = useCallback(async (routeId) => {
     if (!routeId) return
@@ -77,6 +101,11 @@ function AdminDashboard({ user, onLogout }) {
     const timerId = window.setTimeout(() => loadStops(selectedRouteId), 0)
     return () => window.clearTimeout(timerId)
   }, [loadStops, selectedRouteId])
+
+  useEffect(() => {
+    const timerId = window.setTimeout(() => loadTripBoardings(boardingTripId), 0)
+    return () => window.clearTimeout(timerId)
+  }, [boardingTripId, loadTripBoardings])
 
   async function reviewUser(id, status) {
     try {
@@ -321,6 +350,56 @@ function AdminDashboard({ user, onLogout }) {
             <label className="field"><span>Audience</span><select onChange={(event) => setAnnouncementForm({ ...announcementForm, route_id: event.target.value })} value={announcementForm.route_id}><option value="">All routes</option>{routes.map((route) => <option key={route.id} value={route.id}>{route.route_name}</option>)}</select></label>
             <button className="button button--primary button--wide" disabled={busyAction === 'announcement'} type="submit">{busyAction === 'announcement' ? 'Sending…' : 'Send announcement'}</button>
           </form>
+        </article>
+
+        <article className="panel admin-section boarding-admin-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">PASSENGER MANIFEST</span><h2>Trip boarding records</h2></div>
+            <span className="count-chip">{boardingCount} boarded</span>
+          </div>
+          <div className="route-selector-row">
+            <label className="field">
+              <span>Trip</span>
+              <select
+                disabled={trips.length === 0}
+                onChange={(event) => setBoardingTripId(event.target.value)}
+                value={boardingTripId}
+              >
+                <option value="">Select a trip</option>
+                {trips.map((trip) => (
+                  <option key={trip.id} value={trip.id}>
+                    #{trip.id} · {trip.route_name} · {trip.status}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              className="button button--quiet button--small"
+              disabled={!boardingTripId}
+              onClick={() => loadTripBoardings()}
+              type="button"
+            >
+              ↻ Refresh
+            </button>
+          </div>
+          {tripBoardings.length === 0 ? (
+            <div className="empty-state empty-state--compact">
+              <p>{boardingTripId ? 'No students have boarded this trip yet.' : 'Select a trip to view its passengers.'}</p>
+            </div>
+          ) : (
+            <div className="boarding-roster-list">
+              {tripBoardings.map((boarding) => (
+                <div className="boarding-roster-row" key={boarding.id}>
+                  <span className="avatar avatar--small">{boarding.student_name?.slice(0, 1) || 'S'}</span>
+                  <span>
+                    <strong>{boarding.student_name}</strong>
+                    <small>{boarding.student_identifier}</small>
+                  </span>
+                  <time>{new Date(boarding.boarded_at).toLocaleString()}</time>
+                </div>
+              ))}
+            </div>
+          )}
         </article>
       </section>
     </DashboardLayout>

@@ -98,19 +98,26 @@ CREATE TABLE IF NOT EXISTS live_locations (
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS boarding_logs (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
     trip_id INT UNSIGNED NOT NULL,
     student_id INT UNSIGNED NOT NULL,
+    verified_by INT UNSIGNED NOT NULL,
+    boarded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     stop_id INT UNSIGNED NULL,
-    boarded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    method ENUM('QR', 'manual') NOT NULL,
+    method ENUM('QR', 'manual') NOT NULL DEFAULT 'QR',
     PRIMARY KEY (id),
+    UNIQUE KEY uniq_trip_student (trip_id, student_id),
     KEY idx_boarding_logs_student (student_id),
+    KEY idx_boarding_logs_verified_by (verified_by),
     CONSTRAINT fk_boarding_logs_trip
         FOREIGN KEY (trip_id) REFERENCES trips (id)
         ON DELETE CASCADE,
     CONSTRAINT fk_boarding_logs_student
-        FOREIGN KEY (student_id) REFERENCES users (id),
+        FOREIGN KEY (student_id) REFERENCES users (id)
+        ON DELETE CASCADE,
+    CONSTRAINT fk_boarding_logs_verified_by
+        FOREIGN KEY (verified_by) REFERENCES users (id)
+        ON DELETE CASCADE,
     CONSTRAINT fk_boarding_logs_stop
         FOREIGN KEY (stop_id) REFERENCES route_stops (id)
         ON DELETE SET NULL

@@ -68,6 +68,8 @@ function StudentDashboard({ user, onLogout }) {
   const [notifications, setNotifications] = useState([])
   const [qrToken, setQrToken] = useState('')
   const [qrBusy, setQrBusy] = useState(false)
+  const [qrExpiresAt, setQrExpiresAt] = useState(null)
+  const [qrSecondsRemaining, setQrSecondsRemaining] = useState(0)
   const [pushBusy, setPushBusy] = useState(false)
   const [pushEnabled, setPushEnabled] = useState(false)
   const [pageError, setPageError] = useState('')
@@ -179,7 +181,8 @@ function StudentDashboard({ user, onLogout }) {
     setQrBusy(true)
     try {
       const { data } = await api.get('/api/student/qr-token')
-      setQrToken(data.qrToken)
+      setQrToken(data.token || data.qrToken)
+      setQrExpiresAt(Date.now() + (data.expiresInSeconds || 300) * 1000)
     } catch (error) {
       toast.error(getErrorMessage(error, 'Could not refresh your boarding pass.'))
     } finally {
@@ -192,7 +195,10 @@ function StudentDashboard({ user, onLogout }) {
     api
       .get('/api/student/qr-token')
       .then(({ data }) => {
-        if (active) setQrToken(data.qrToken)
+        if (active) {
+          setQrToken(data.token || data.qrToken)
+          setQrExpiresAt(Date.now() + (data.expiresInSeconds || 300) * 1000)
+        }
       })
       .catch((error) => {
         if (active) toast.error(getErrorMessage(error, 'Could not load your boarding pass.'))
@@ -202,6 +208,28 @@ function StudentDashboard({ user, onLogout }) {
       active = false
     }
   }, [])
+
+  useEffect(() => {
+    if (!qrExpiresAt) return undefined
+
+    const updateRemaining = () => {
+      setQrSecondsRemaining(Math.max(0, Math.ceil((qrExpiresAt - Date.now()) / 1000)))
+    }
+    updateRemaining()
+    const intervalId = window.setInterval(updateRemaining, 1000)
+    return () => window.clearInterval(intervalId)
+  }, [qrExpiresAt])
+
+  async function copyQrToken() {
+    if (!qrToken) return
+    try {
+      await navigator.clipboard.writeText(qrToken)
+      toast.success('Boarding token copied.')
+    } catch (error) {
+      console.error('Could not copy the boarding token:', error.message)
+      toast.error('Could not copy the token. Select and copy the text instead.')
+    }
+  }
 
   const stops = tracking?.stops || []
   const location = tracking?.live_location
@@ -366,9 +394,11 @@ function StudentDashboard({ user, onLogout }) {
           <div className="panel-heading">
             <div>
               <span className="eyebrow">QUICK BOARDING</span>
-              <h2>Your boarding pass</h2>
+              <h2>My Boarding QR</h2>
             </div>
-            <span className="pass-status"><span /> READY</span>
+            <span className={`pass-status ${qrSecondsRemaining === 0 ? 'pass-status--expired' : ''}`}>
+              <span /> {qrSecondsRemaining > 0 ? 'VALID' : 'EXPIRED'}
+            </span>
           </div>
           <p className="panel-intro">Show this code to your driver when you board.</p>
           <div className="qr-card">
@@ -386,11 +416,27 @@ function StudentDashboard({ user, onLogout }) {
           </div>
           <div className="qr-owner">
             <span className="avatar avatar--small">{user.name?.slice(0, 1).toUpperCase() || 'S'}</span>
-            <div><strong>{user.name}</strong><small>Student boarding pass · refreshes on request</small></div>
+            <div>
+              <strong>{user.name}</strong>
+              <small>
+                {qrSecondsRemaining > 0
+                  ? `Refreshes in ${Math.floor(qrSecondsRemaining / 60)}:${String(qrSecondsRemaining % 60).padStart(2, '0')}`
+                  : 'This QR has expired. Refresh to board.'}
+              </small>
+            </div>
           </div>
-          <button className="button button--outline button--wide" disabled={qrBusy} onClick={refreshQr} type="button">
-            <span aria-hidden="true">↻</span> {qrBusy ? 'Refreshing…' : 'Refresh QR'}
-          </button>
+          <div className="qr-action-row">
+            <button className="button button--outline" disabled={qrBusy} onClick={refreshQr} type="button">
+              <span aria-hidden="true">↻</span> {qrBusy ? 'Refreshing…' : 'Refresh QR'}
+            </button>
+            <button className="button button--quiet" disabled={!qrToken} onClick={copyQrToken} type="button">
+              Copy token
+            </button>
+          </div>
+          <label className="field qr-token-field">
+            <span>Copyable token</span>
+            <textarea aria-label="Copyable boarding token" readOnly rows="2" value={qrToken} />
+          </label>
           {boardingTime && (
             <div className="boarding-confirmation">
               <span className="check-mark">✓</span>
@@ -454,7 +500,23 @@ function StudentDashboard({ user, onLogout }) {
                   ) : (
                     <>
                       <strong>{stop.live_eta_minutes === 0 ? 'Arriving' : `${stop.live_eta_minutes} min`}</strong>
+                      {stop.distance_km !== null &&
+                        stop.distance_km !== undefined &&
+                        Number.isFinite(Number(stop.distance_km)) && (
+                        <small className="eta-meta">
+                          {Number(stop.distance_km).toFixed(1)} km · {stop.distanceSource === 'road' ? 'Road' : 'Estimated'}
+                        </small>
+                      )}
                       <small>{formatDateTime(stop.estimated_arrival_at)}</small>
+                      <small className="eta-meta">
+                        {stop.etaSource === 'live_speed'
+                          ? 'Live speed'
+                          : stop.etaSource === 'road_duration'
+                            ? 'Road ETA'
+                            : stop.etaSource === 'default_speed'
+                            ? 'Default-speed ETA'
+                              : ''}
+                      </small>
                     </>
                   )}
                 </div>

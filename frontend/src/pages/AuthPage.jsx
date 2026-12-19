@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import api, { clearSession, getErrorMessage } from '../api'
 import InstallAppButton from '../components/InstallAppButton'
+import PasswordInput from '../components/PasswordInput'
 
 function AuthPage({ mode, onAuthenticated }) {
   const isRegister = mode === 'register'
@@ -213,17 +214,21 @@ function AuthPage({ mode, onAuthenticated }) {
             </label>
             <label className="field">
               <span>Password</span>
-              <input
+              <PasswordInput
                 autoComplete={isRegister ? 'new-password' : 'current-password'}
                 minLength={isRegister ? 8 : undefined}
                 name="password"
                 onChange={updateField}
                 placeholder={isRegister ? 'At least 8 characters' : 'Enter your password'}
                 required
-                type="password"
                 value={form.password}
               />
             </label>
+            {!isRegister && (
+              <div className="auth-forgot-link">
+                <Link to="/forgot-password">Forgot password?</Link>
+              </div>
+            )}
 
             {error && <div className="form-alert form-alert--error" role="alert">{error}</div>}
             {success && <div className="form-alert form-alert--success" role="status">{success}</div>}

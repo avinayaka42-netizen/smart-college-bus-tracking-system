@@ -9,6 +9,8 @@ import './App.css'
 const AdminDashboard = lazy(() => import('./pages/AdminDashboard'))
 const DriverDashboard = lazy(() => import('./pages/DriverDashboard'))
 const StudentDashboard = lazy(() => import('./pages/StudentDashboard'))
+const ForgotPassword = lazy(() => import('./pages/ForgotPassword'))
+const ResetPassword = lazy(() => import('./pages/ResetPassword'))
 
 function readStoredUser() {
   try {
@@ -79,6 +81,8 @@ function AppRoutes() {
             )
           }
         />
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/reset-password" element={<ResetPassword />} />
         <Route
           path="/student"
           element={

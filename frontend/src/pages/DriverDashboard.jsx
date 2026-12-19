@@ -19,6 +19,7 @@ function DriverDashboard({ user, onLogout }) {
   const [studentId, setStudentId] = useState('')
   const [stopId, setStopId] = useState('')
   const [boardingBusy, setBoardingBusy] = useState(false)
+  const [boardingByTrip, setBoardingByTrip] = useState({})
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraStarting, setCameraStarting] = useState(false)
   const [simulatingStop, setSimulatingStop] = useState(false)
@@ -82,6 +83,45 @@ function DriverDashboard({ user, onLogout }) {
   const selectedTrip = trips.find((trip) => String(trip.id) === String(selectedTripId))
   const activeTripId = selectedTrip?.id
   const activeTripStatus = selectedTrip?.status
+  const selectedBoarding = boardingByTrip[String(selectedTripId)] || { students: [], totalBoarded: 0 }
+
+  const refreshBoardingLogs = useCallback(async (tripId = selectedTripId) => {
+    if (!tripId) return
+    try {
+      const { data } = await api.get(`/api/trips/${tripId}/boarding-logs`)
+      setBoardingByTrip((current) => ({
+        ...current,
+        [String(tripId)]: {
+          students: data.students || [],
+          totalBoarded: data.totalBoarded || 0,
+        },
+      }))
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not load the boarded student list.'))
+    }
+  }, [selectedTripId])
+
+  useEffect(() => {
+    if (!activeTripId) return undefined
+
+    let intervalId
+    let active = true
+    const refresh = () => {
+      if (active) void refreshBoardingLogs(activeTripId)
+    }
+    function stopPolling() {
+      active = false
+      if (intervalId !== undefined) window.clearInterval(intervalId)
+    }
+
+    window.addEventListener(API_AUTH_FAILURE_EVENT, stopPolling)
+    refresh()
+    if (activeTripStatus === 'active') intervalId = window.setInterval(refresh, 5000)
+    return () => {
+      window.removeEventListener(API_AUTH_FAILURE_EVENT, stopPolling)
+      stopPolling()
+    }
+  }, [activeTripId, activeTripStatus, refreshBoardingLogs])
 
   useEffect(() => {
     if (!sharing || !activeTripId || activeTripStatus !== 'active' || !navigator.geolocation) {
@@ -230,11 +270,16 @@ function DriverDashboard({ user, onLogout }) {
     setBoardingBusy(true)
     try {
       const { data } = await api.post(
-        `/api/driver/trips/${selectedTrip.id}/board`,
-        { qrToken: token.trim() },
+        '/api/driver/verify-boarding',
+        { qrToken: token.trim(), tripId: selectedTrip.id },
       )
-      toast.success(`Boarding recorded at ${new Date(data.boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`)
+      if (data.alreadyBoarded) {
+        toast.info(`${data.student?.name || 'This student'} is already boarded on this trip.`)
+      } else {
+        toast.success(`${data.student?.name || 'Student'} boarded at ${new Date(data.boardedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`)
+      }
       setQrToken('')
+      await refreshBoardingLogs(selectedTrip.id)
     } catch (error) {
       if (error.response?.status === 409) {
         toast.error('This student is already boarded on this trip.')
@@ -302,6 +347,7 @@ function DriverDashboard({ user, onLogout }) {
       toast.success(`Boarding recorded at ${new Date(data.boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`)
       setStudentId('')
       setStopId('')
+      await refreshBoardingLogs(selectedTrip.id)
     } catch (error) {
       if (error.response?.status === 409) {
         toast.error('This student is already boarded on this trip.')
@@ -472,7 +518,7 @@ function DriverDashboard({ user, onLogout }) {
 
         <article className="panel driver-tool-panel">
           <div className="panel-heading">
-            <div><span className="eyebrow">PASSENGER CHECK-IN</span><h2>Record boarding</h2></div>
+            <div><span className="eyebrow">PASSENGER CHECK-IN</span><h2>Scan Student QR</h2></div>
             <span className="tool-icon tool-icon--green">✓</span>
           </div>
           <details
@@ -537,6 +583,28 @@ function DriverDashboard({ user, onLogout }) {
             </button>
           </form>
           {!canOperate && <p className="field-hint">Boarding can be recorded once a trip is active.</p>}
+          <div className="boarding-roster">
+            <div className="boarding-roster-heading">
+              <strong>Boarded students</strong>
+              <span className="count-chip">{selectedBoarding.totalBoarded} boarded</span>
+            </div>
+            {selectedBoarding.students.length === 0 ? (
+              <p className="muted-copy">No students have boarded this trip yet.</p>
+            ) : (
+              <div className="boarding-roster-list">
+                {selectedBoarding.students.map((boarding) => (
+                  <div className="boarding-roster-row" key={boarding.id}>
+                    <span className="avatar avatar--small">{boarding.student_name?.slice(0, 1) || 'S'}</span>
+                    <span>
+                      <strong>{boarding.student_name}</strong>
+                      <small>{boarding.student_identifier}</small>
+                    </span>
+                    <time>{new Date(boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </article>
 
         <article className="panel driver-tool-panel delay-panel">

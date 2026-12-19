@@ -1,10 +1,16 @@
 import "dotenv/config";
 import bcrypt from "bcryptjs";
 import cors from "cors";
+import { createHash, randomBytes } from "node:crypto";
 import express from "express";
 import jwt from "jsonwebtoken";
+import nodemailer from "nodemailer";
 import pool from "./db.js";
-import { DEFAULT_BUS_SPEED_KMPH, haversineDistanceKm } from "./geo.js";
+import {
+  calculateEta,
+  DEFAULT_BUS_SPEED_KMPH,
+  haversineDistanceKm,
+} from "./geo.js";
 import { requireRole, verifyJwt } from "./middleware/auth.js";
 import {
   sendRoutePush,
@@ -16,6 +22,10 @@ const app = express();
 const port = Number(process.env.PORT) || 3000;
 const allowedRoles = new Set(["student", "driver"]);
 const allowedStatuses = new Set(["pending", "approved", "rejected"]);
+const ROAD_ROUTE_CACHE_TTL_MS = 20_000;
+const ROAD_ROUTE_CACHE_LIMIT = 1_000;
+const ROAD_ROUTE_GRID_METERS = 50;
+const roadRouteCache = new Map();
 const configuredCorsOrigins = process.env.CORS_ORIGINS
   ?.split(",")
   .map((origin) => origin.trim())
@@ -43,6 +53,74 @@ async function attemptPush(label, send) {
   } catch (error) {
     console.error(`Firebase push delivery failed (${label}):`, error.message);
   }
+}
+
+function snapCoordinateToGrid(latitude, longitude) {
+  const latitudeStep = ROAD_ROUTE_GRID_METERS / 111_320;
+  const longitudeStep =
+    ROAD_ROUTE_GRID_METERS /
+    (111_320 * Math.max(Math.cos((latitude * Math.PI) / 180), 0.01));
+
+  return {
+    latitude: Math.round(latitude / latitudeStep) * latitudeStep,
+    longitude: Math.round(longitude / longitudeStep) * longitudeStep,
+  };
+}
+
+async function getRoadRouteMetrics(fromLatitude, fromLongitude, toLatitude, toLongitude) {
+  const from = snapCoordinateToGrid(fromLatitude, fromLongitude);
+  const to = snapCoordinateToGrid(toLatitude, toLongitude);
+  const key = [
+    from.latitude.toFixed(6),
+    from.longitude.toFixed(6),
+    to.latitude.toFixed(6),
+    to.longitude.toFixed(6),
+  ].join(",");
+  const now = Date.now();
+
+  for (const [cacheKey, entry] of roadRouteCache) {
+    if (entry.expiresAt <= now) roadRouteCache.delete(cacheKey);
+  }
+  const cached = roadRouteCache.get(key);
+  if (cached) return cached.promise ?? cached.metrics;
+
+  const entry = {
+    metrics: { distanceKm: null, durationSeconds: null },
+    promise: null,
+    expiresAt: now + ROAD_ROUTE_CACHE_TTL_MS,
+  };
+  const url =
+    `https://router.project-osrm.org/route/v1/driving/` +
+    `${from.longitude.toFixed(6)},${from.latitude.toFixed(6)};` +
+    `${to.longitude.toFixed(6)},${to.latitude.toFixed(6)}?overview=false`;
+  entry.promise = (async () => {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
+      if (response.ok) {
+        const result = await response.json();
+        const route = result.code === "Ok" ? result.routes?.[0] : null;
+        if (route) {
+          if (Number.isFinite(route.distance) && route.distance >= 0) {
+            entry.metrics.distanceKm = route.distance / 1000;
+          }
+          if (Number.isFinite(route.duration) && route.duration >= 0) {
+            entry.metrics.durationSeconds = route.duration;
+          }
+        }
+      }
+    } catch {
+      // The tracking response marks the resulting Haversine fallback as estimated.
+    }
+
+    entry.promise = null;
+    entry.expiresAt = Date.now() + ROAD_ROUTE_CACHE_TTL_MS;
+    return entry.metrics;
+  })();
+  roadRouteCache.set(key, entry);
+  while (roadRouteCache.size > ROAD_ROUTE_CACHE_LIMIT) {
+    roadRouteCache.delete(roadRouteCache.keys().next().value);
+  }
+  return entry.promise;
 }
 
 function isCoordinatePair(latitude, longitude) {
@@ -175,6 +253,139 @@ app.post("/api/auth/login", async (req, res, next) => {
     return res.json({ token, user: safeUser });
   } catch (error) {
     return next(error);
+  }
+});
+
+app.post("/api/auth/forgot-password", async (req, res, next) => {
+  const email =
+    typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: "Enter a valid email address" });
+  }
+
+  const genericMessage =
+    "If an account exists for that email, password reset instructions will be sent.";
+
+  try {
+    const [users] = await pool.execute(
+      "SELECT id, email FROM users WHERE email = ? LIMIT 1",
+      [email],
+    );
+    const matchedUser = users[0];
+    if (!matchedUser) return res.json({ message: genericMessage });
+
+    const rawToken = randomBytes(32).toString("hex");
+    const tokenHash = createHash("sha256").update(rawToken).digest("hex");
+    const connection = await pool.getConnection();
+    let user;
+    try {
+      await connection.beginTransaction();
+      const [lockedUsers] = await connection.execute(
+        "SELECT id, email FROM users WHERE id = ? FOR UPDATE",
+        [matchedUser.id],
+      );
+      user = lockedUsers[0];
+      if (!user) {
+        await connection.rollback();
+        return res.json({ message: genericMessage });
+      }
+      await connection.execute(
+        "DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL",
+        [user.id],
+      );
+      await connection.execute(
+        `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+         VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 15 MINUTE))`,
+        [user.id, tokenHash],
+      );
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+
+    const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:5173")
+      .trim()
+      .replace(/\/+$/, "");
+    const resetUrl = `${frontendUrl}/reset-password?token=${rawToken}`;
+    if (process.env.EMAIL_USER && process.env.EMAIL_APP_PASSWORD) {
+      try {
+        const transporter = nodemailer.createTransport({
+          service: "gmail",
+          auth: {
+            user: process.env.EMAIL_USER,
+            pass: process.env.EMAIL_APP_PASSWORD,
+          },
+        });
+        await transporter.sendMail({
+          from: process.env.EMAIL_USER,
+          to: user.email,
+          subject: "Reset your Smart Bus password",
+          text: `Use this link to reset your password. It expires in 15 minutes:\n\n${resetUrl}`,
+          html: `<p>Use this link to reset your Smart Bus password. It expires in 15 minutes:</p><p><a href="${resetUrl}">Reset password</a></p>`,
+        });
+      } catch (error) {
+        console.error("Could not send password reset email:", error.message);
+      }
+    } else {
+      console.info(`Password reset URL for ${user.email}: ${resetUrl}`);
+    }
+
+    return res.json({ message: genericMessage });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/auth/reset-password", async (req, res, next) => {
+  const { token, newPassword } = req.body ?? {};
+  if (
+    typeof token !== "string" ||
+    !/^[a-f0-9]{64}$/i.test(token) ||
+    typeof newPassword !== "string" ||
+    newPassword.length < 8
+  ) {
+    return res.status(400).json({
+      error: "A valid reset token and a password of at least 8 characters are required",
+    });
+  }
+
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [tokens] = await connection.execute(
+      `SELECT id, user_id
+       FROM password_reset_tokens
+       WHERE token_hash = ? AND used_at IS NULL AND expires_at > NOW()
+       LIMIT 1
+       FOR UPDATE`,
+      [tokenHash],
+    );
+    const resetToken = tokens[0];
+    if (!resetToken) {
+      await connection.rollback();
+      return res.status(400).json({ error: "This password reset link is invalid or expired" });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await connection.execute(
+      "UPDATE users SET password_hash = ? WHERE id = ?",
+      [passwordHash, resetToken.user_id],
+    );
+    await connection.execute(
+      "UPDATE password_reset_tokens SET used_at = NOW() WHERE id = ?",
+      [resetToken.id],
+    );
+    await connection.commit();
+    return res.json({ message: "Password reset successfully. You can now sign in." });
+  } catch (error) {
+    await connection.rollback();
+    return next(error);
+  } finally {
+    connection.release();
   }
 });
 
@@ -1072,42 +1283,94 @@ app.get(
         : NaN;
       const staleGps =
         !Number.isFinite(recordedAt) || Date.now() - recordedAt > 60_000;
-      const etaSpeed =
-        liveLocation?.speed_kmph && liveLocation.speed_kmph > 0
-          ? liveLocation.speed_kmph
-          : DEFAULT_BUS_SPEED_KMPH;
+      const routeMetricsByStop = new Map();
+      if (liveLocation) {
+        await Promise.all(
+          stopProgress.stops.map(async (stop) => {
+            const stopLatitude = Number(stop.latitude);
+            const stopLongitude = Number(stop.longitude);
+            if (
+              !isCoordinatePair(liveLocation.latitude, liveLocation.longitude) ||
+              !isCoordinatePair(stopLatitude, stopLongitude)
+            ) {
+              return;
+            }
+
+            const straightLineDistanceKm = haversineDistanceKm(
+              liveLocation.latitude,
+              liveLocation.longitude,
+              stopLatitude,
+              stopLongitude,
+            );
+            const roadMetrics = await getRoadRouteMetrics(
+              liveLocation.latitude,
+              liveLocation.longitude,
+              stopLatitude,
+              stopLongitude,
+            );
+            routeMetricsByStop.set(stop.id, {
+              distanceKm:
+                roadMetrics.distanceKm ??
+                straightLineDistanceKm * 1.25,
+              distanceSource:
+                roadMetrics.distanceKm === null ? "estimated" : "road",
+              durationSeconds: roadMetrics.durationSeconds,
+            });
+          }),
+        );
+      }
+
       const trackedStops = stopProgress.stops.map((stop) => {
+        const routeMetrics = routeMetricsByStop.get(stop.id);
+        const distanceFields = routeMetrics
+          ? {
+              distance_km: routeMetrics.distanceKm,
+              distanceSource: routeMetrics.distanceSource,
+            }
+          : { distance_km: null, distanceSource: null };
         if (stop.status === "reached" || stop.status === "arriving") {
           return {
             ...stop,
+            ...distanceFields,
             live_eta_minutes: null,
             estimated_arrival_at: null,
+            etaSource: null,
           };
         }
         if (!liveLocation) {
           return {
             ...stop,
+            ...distanceFields,
             live_eta_minutes: null,
             estimated_arrival_at: plannedTimeAsIso(stop.planned_arrival_time),
+            etaSource: null,
           };
         }
 
-        const distanceKm =
-          stop.distance_km ??
-          haversineDistanceKm(
-            liveLocation.latitude,
-            liveLocation.longitude,
-            Number(stop.latitude),
-            Number(stop.longitude),
-          );
-        const etaMinutes = Math.ceil((distanceKm / etaSpeed) * 60);
+        if (!routeMetrics) {
+          return {
+            ...stop,
+            ...distanceFields,
+            live_eta_minutes: null,
+            estimated_arrival_at: plannedTimeAsIso(stop.planned_arrival_time),
+            etaSource: null,
+          };
+        }
+
+        const eta = calculateEta(
+          routeMetrics.distanceKm,
+          liveLocation.speed_kmph,
+          routeMetrics.durationSeconds,
+          DEFAULT_BUS_SPEED_KMPH,
+        );
         return {
           ...stop,
-          distance_km: distanceKm,
-          live_eta_minutes: etaMinutes,
+          ...distanceFields,
+          live_eta_minutes: eta.etaMinutes,
           estimated_arrival_at: new Date(
-            Date.now() + etaMinutes * 60_000,
+            Date.now() + eta.etaMinutes * 60_000,
           ).toISOString(),
+          etaSource: eta.etaSource,
         };
       });
       const campusStop = trackedStops[trackedStops.length - 1] ?? null;
@@ -1116,20 +1379,24 @@ app.get(
       let estimatedCampusReachingAt = campusReachedAt;
       if (!estimatedCampusReachingAt && campusStop) {
         if (liveLocation) {
-          const campusDistanceKm =
-            campusStop.distance_km ??
-            haversineDistanceKm(
-              liveLocation.latitude,
-              liveLocation.longitude,
-              Number(campusStop.latitude),
-              Number(campusStop.longitude),
+          const campusMetrics = routeMetricsByStop.get(campusStop.id);
+          if (campusMetrics) {
+            const campusEta = calculateEta(
+              campusMetrics.distanceKm,
+              liveLocation.speed_kmph,
+              campusMetrics.durationSeconds,
+              DEFAULT_BUS_SPEED_KMPH,
             );
-          const campusEtaMinutes = Math.ceil(
-            (campusDistanceKm / etaSpeed) * 60,
-          );
-          estimatedCampusReachingAt = new Date(
-            Date.now() + campusEtaMinutes * 60_000,
-          ).toISOString();
+            if (campusEta.etaMinutes !== null) {
+              estimatedCampusReachingAt = new Date(
+                Date.now() + campusEta.etaMinutes * 60_000,
+              ).toISOString();
+            }
+          } else {
+            estimatedCampusReachingAt = plannedTimeAsIso(
+              campusStop.planned_arrival_time,
+            );
+          }
         } else {
           estimatedCampusReachingAt = campusStop.estimated_arrival_at;
         }
@@ -1187,16 +1454,194 @@ app.get(
       return res.status(500).json({ error: "Authentication is not configured" });
     }
 
-    const qrToken = jwt.sign(
-      {
-        studentId: req.user.id,
-        routeId: req.user.route_id,
-        type: "boarding_qr",
-      },
+    const token = jwt.sign(
+      { sub: String(req.user.id), purpose: "bus_boarding" },
       process.env.JWT_SECRET,
-      { expiresIn: "10m" },
+      { expiresIn: 300 },
     );
-    return res.json({ qrToken });
+    return res.json({ token, qrToken: token, expiresInSeconds: 300 });
+  },
+);
+
+app.post(
+  "/api/driver/verify-boarding",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    const { qrToken, tripId } = req.body ?? {};
+    if (
+      typeof qrToken !== "string" ||
+      qrToken.length > 4096 ||
+      !isPositiveInteger(Number(tripId))
+    ) {
+      return res.status(400).json({ error: "A valid qrToken and tripId are required" });
+    }
+
+    let payload;
+    try {
+      payload = jwt.verify(qrToken, process.env.JWT_SECRET);
+    } catch {
+      return res.status(400).json({ error: "Invalid or expired boarding QR token" });
+    }
+    if (
+      typeof payload !== "object" ||
+      payload.purpose !== "bus_boarding" ||
+      !/^\d+$/.test(String(payload.sub ?? "")) ||
+      !isPositiveInteger(Number(payload.sub))
+    ) {
+      return res.status(400).json({ error: "Invalid or expired boarding QR token" });
+    }
+
+    const studentId = Number(payload.sub);
+    const numericTripId = Number(tripId);
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [trips] = await connection.execute(
+        `SELECT id, driver_id, status
+         FROM trips WHERE id = ? FOR UPDATE`,
+        [numericTripId],
+      );
+      const trip = trips[0];
+      if (!trip) {
+        await connection.rollback();
+        return res.status(404).json({ error: "Trip not found" });
+      }
+      if (Number(trip.driver_id) !== req.user.id) {
+        await connection.rollback();
+        return res.status(403).json({ error: "This trip is assigned to a different driver." });
+      }
+      if (trip.status !== "active") {
+        await connection.rollback();
+        return res.status(409).json({ error: "Trip must be active to verify boarding" });
+      }
+
+      const [students] = await connection.execute(
+        `SELECT id, name, email
+         FROM users WHERE id = ? AND role = 'student' AND status = 'approved'
+         LIMIT 1`,
+        [studentId],
+      );
+      const student = students[0];
+      if (!student) {
+        await connection.rollback();
+        return res.status(400).json({ error: "Approved student account not found" });
+      }
+
+      const [existing] = await connection.execute(
+        `SELECT id, boarded_at
+         FROM boarding_logs WHERE trip_id = ? AND student_id = ? LIMIT 1`,
+        [numericTripId, studentId],
+      );
+      if (existing.length > 0) {
+        await connection.rollback();
+        return res.json({
+          alreadyBoarded: true,
+          student: { id: student.id, identifier: student.email, name: student.name },
+          boardedAt: existing[0].boarded_at,
+          boarding: { id: existing[0].id, boarded_at: existing[0].boarded_at },
+        });
+      }
+
+      const [inserted] = await connection.execute(
+        `INSERT INTO boarding_logs (trip_id, student_id, verified_by, boarded_at, method)
+         VALUES (?, ?, ?, NOW(), 'QR')`,
+        [numericTripId, studentId, req.user.id],
+      );
+      const [boardingRows] = await connection.execute(
+        `SELECT id, boarded_at FROM boarding_logs WHERE id = ?`,
+        [inserted.insertId],
+      );
+      await connection.execute(
+        `INSERT INTO notifications (user_id, title, message, type)
+         VALUES (?, 'Boarding confirmed', ?, 'boarding_confirmed')`,
+        [studentId, `Your boarding on trip ${numericTripId} has been verified.`],
+      );
+      await connection.commit();
+      await attemptPush("boarding confirmation", () =>
+        sendUserPush(
+          pool,
+          studentId,
+          "Boarding confirmed",
+          `Your boarding on trip ${numericTripId} has been verified.`,
+          { tripId: numericTripId, type: "boarding_confirmed" },
+        ),
+      );
+      return res.status(201).json({
+        alreadyBoarded: false,
+        student: { id: student.id, identifier: student.email, name: student.name },
+        boardedAt: boardingRows[0].boarded_at,
+        boarding: boardingRows[0],
+      });
+    } catch (error) {
+      await connection.rollback();
+      if (error.code === "ER_DUP_ENTRY") {
+        const [existing] = await pool.execute(
+          `SELECT bl.boarded_at, u.id, u.name, u.email
+           FROM boarding_logs bl
+           JOIN users u ON u.id = bl.student_id
+           WHERE bl.trip_id = ? AND bl.student_id = ? LIMIT 1`,
+          [numericTripId, studentId],
+        );
+        if (existing.length > 0) {
+          return res.json({
+            alreadyBoarded: true,
+            student: {
+              id: existing[0].id,
+              identifier: existing[0].email,
+              name: existing[0].name,
+            },
+            boardedAt: existing[0].boarded_at,
+            boarding: { boarded_at: existing[0].boarded_at },
+          });
+        }
+      }
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);
+
+app.get(
+  "/api/trips/:tripId/boarding-logs",
+  verifyJwt,
+  requireRole("driver", "admin"),
+  async (req, res, next) => {
+    const tripId = Number(req.params.tripId);
+    if (!isPositiveInteger(tripId)) {
+      return res.status(400).json({ error: "Invalid trip id" });
+    }
+
+    try {
+      const [trips] = await pool.execute(
+        "SELECT id, driver_id FROM trips WHERE id = ? LIMIT 1",
+        [tripId],
+      );
+      const trip = trips[0];
+      if (!trip) return res.status(404).json({ error: "Trip not found" });
+      if (req.user.role === "driver" && Number(trip.driver_id) !== req.user.id) {
+        return res.status(403).json({ error: "This trip is assigned to a different driver." });
+      }
+
+      const [students] = await pool.execute(
+        `SELECT bl.id, bl.trip_id, bl.student_id, u.name AS student_name,
+                u.email AS student_identifier, bl.verified_by,
+                bl.boarded_at, bl.method, bl.stop_id
+         FROM boarding_logs bl
+         JOIN users u ON u.id = bl.student_id
+         WHERE bl.trip_id = ?
+         ORDER BY bl.boarded_at ASC, bl.id ASC`,
+        [tripId],
+      );
+      return res.json({
+        tripId,
+        totalBoarded: students.length,
+        students,
+      });
+    } catch (error) {
+      return next(error);
+    }
   },
 );
 
@@ -1228,16 +1673,25 @@ app.post(
 
       try {
         const payload = jwt.verify(body.qrToken, process.env.JWT_SECRET);
-        if (
-          typeof payload !== "object" ||
-          payload.type !== "boarding_qr" ||
-          !isPositiveInteger(payload.studentId) ||
-          !isPositiveInteger(payload.routeId)
-        ) {
+        if (typeof payload !== "object") {
           return res.status(401).json({ error: "Invalid boarding QR token" });
         }
-        studentId = payload.studentId;
-        qrRouteId = payload.routeId;
+        if (
+          payload.purpose === "bus_boarding" &&
+          /^\d+$/.test(String(payload.sub ?? "")) &&
+          isPositiveInteger(Number(payload.sub))
+        ) {
+          studentId = Number(payload.sub);
+        } else if (
+          payload.type === "boarding_qr" &&
+          isPositiveInteger(payload.studentId) &&
+          isPositiveInteger(payload.routeId)
+        ) {
+          studentId = payload.studentId;
+          qrRouteId = payload.routeId;
+        } else {
+          return res.status(401).json({ error: "Invalid boarding QR token" });
+        }
         method = "QR";
       } catch {
         return res.status(401).json({ error: "Invalid or expired boarding QR token" });
@@ -1309,9 +1763,9 @@ app.post(
 
       const [result] = await connection.execute(
         `INSERT INTO boarding_logs
-           (trip_id, student_id, stop_id, boarded_at, method)
-         VALUES (?, ?, ?, NOW(), ?)`,
-        [tripId, studentId, stopId, method],
+           (trip_id, student_id, verified_by, stop_id, boarded_at, method)
+         VALUES (?, ?, ?, ?, NOW(), ?)`,
+        [tripId, studentId, req.user.id, stopId, method],
       );
       await connection.execute(
         `INSERT INTO notifications (user_id, title, message, type)
