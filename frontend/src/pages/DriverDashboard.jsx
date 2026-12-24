@@ -29,6 +29,7 @@ function DriverDashboard({ user, onLogout }) {
   const [boardingByTrip, setBoardingByTrip] = useState({})
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraStarting, setCameraStarting] = useState(false)
+  const [cameraError, setCameraError] = useState('')
   const [simulatingStop, setSimulatingStop] = useState(false)
   const [delayMinutes, setDelayMinutes] = useState('')
   const [delayReason, setDelayReason] = useState('')
@@ -308,13 +309,31 @@ function DriverDashboard({ user, onLogout }) {
     }
 
     setCameraStarting(true)
+    setCameraError('')
+    await stopCamera()
     const scanner = new Html5Qrcode('driver-qr-reader')
     qrScannerRef.current = scanner
-    const scanConfig = { fps: 10, qrbox: { width: 240, height: 240 } }
+    const scanConfig = {
+      fps: 10,
+      qrbox: (width, height) => {
+        const size = Math.floor(Math.min(width, height) * 0.7)
+        return { width: size, height: size }
+      },
+    }
     const onScanSuccess = (decodedText) => {
       if (scanSubmittingRef.current) return
       scanSubmittingRef.current = true
       void recordQrBoarding(decodedText, true)
+    }
+    const enableInlineVideoPlayback = () => {
+      const video = document.querySelector('#driver-qr-reader video')
+      if (!video) return
+      video.setAttribute('playsinline', '')
+      video.setAttribute('muted', '')
+      video.setAttribute('autoplay', '')
+      video.playsInline = true
+      video.muted = true
+      video.autoplay = true
     }
 
     try {
@@ -325,6 +344,7 @@ function DriverDashboard({ user, onLogout }) {
           onScanSuccess,
           () => {},
         )
+        enableInlineVideoPlayback()
       } catch (preferredError) {
         if (isCameraPermissionDenied(preferredError)) {
           throw new Error(cameraPermissionError, { cause: preferredError })
@@ -344,6 +364,7 @@ function DriverDashboard({ user, onLogout }) {
           try {
             scanner.clear()
             await scanner.start(camera.id, scanConfig, onScanSuccess, () => {})
+            enableInlineVideoPlayback()
             started = true
             break
           } catch (error) {
@@ -369,6 +390,7 @@ function DriverDashboard({ user, onLogout }) {
       const message = isCameraPermissionDenied(error)
         ? cameraPermissionError
         : error.message || 'Could not start the camera. Check that a camera is connected and try again.'
+      setCameraError(error?.cause?.message || error?.message || String(error))
       toast.error(message)
     } finally {
       setCameraStarting(false)
@@ -588,7 +610,12 @@ function DriverDashboard({ user, onLogout }) {
                 Stop Camera
               </button>
             </div>
-            <div className="camera-scan-view" id="driver-qr-reader" />
+            {cameraError && <p className="field-hint" role="alert">{cameraError}</p>}
+            <div
+              className="camera-scan-view"
+              id="driver-qr-reader"
+              style={{ width: '100%', minHeight: '300px' }}
+            />
             {!canOperate && <p className="field-hint">Start an active trip before opening the camera.</p>}
           </details>
           <form className="tool-form" onSubmit={recordBoarding}>
