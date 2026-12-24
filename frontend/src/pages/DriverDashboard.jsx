@@ -6,6 +6,15 @@ import DashboardLayout from '../components/DashboardLayout'
 import InstallAppButton from '../components/InstallAppButton'
 
 const demoPosition = { latitude: 15.147, longitude: 76.9239 }
+const cameraPermissionError =
+  'Camera permission was denied. Allow camera access in your browser settings, then try again.'
+
+function isCameraPermissionDenied(error) {
+  const message = `${error?.name || ''} ${error?.message || error || ''}`.toLowerCase()
+  return message.includes('notallowederror')
+    || message.includes('permission denied')
+    || message.includes('permission was denied')
+}
 
 function DriverDashboard({ user, onLogout }) {
   const [trips, setTrips] = useState([])
@@ -14,8 +23,6 @@ function DriverDashboard({ user, onLogout }) {
   const [sharing, setSharing] = useState(false)
   const [gpsStatus, setGpsStatus] = useState('GPS sharing is off')
   const [gpsPosition, setGpsPosition] = useState(null)
-  const [boardingMode, setBoardingMode] = useState('qr')
-  const [qrToken, setQrToken] = useState('')
   const [studentId, setStudentId] = useState('')
   const [stopId, setStopId] = useState('')
   const [boardingBusy, setBoardingBusy] = useState(false)
@@ -278,7 +285,6 @@ function DriverDashboard({ user, onLogout }) {
       } else {
         toast.success(`${data.student?.name || 'Student'} boarded at ${new Date(data.boardedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`)
       }
-      setQrToken('')
       await refreshBoardingLogs(selectedTrip.id)
     } catch (error) {
       if (error.response?.status === 409) {
@@ -304,17 +310,53 @@ function DriverDashboard({ user, onLogout }) {
     setCameraStarting(true)
     const scanner = new Html5Qrcode('driver-qr-reader')
     qrScannerRef.current = scanner
+    const scanConfig = { fps: 10, qrbox: { width: 240, height: 240 } }
+    const onScanSuccess = (decodedText) => {
+      if (scanSubmittingRef.current) return
+      scanSubmittingRef.current = true
+      void recordQrBoarding(decodedText, true)
+    }
+
     try {
-      await scanner.start(
-        { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 240, height: 240 } },
-        (decodedText) => {
-          if (scanSubmittingRef.current) return
-          scanSubmittingRef.current = true
-          void recordQrBoarding(decodedText, true)
-        },
-        () => {},
-      )
+      try {
+        await scanner.start(
+          { facingMode: 'environment' },
+          scanConfig,
+          onScanSuccess,
+          () => {},
+        )
+      } catch (preferredError) {
+        if (isCameraPermissionDenied(preferredError)) {
+          throw new Error(cameraPermissionError, { cause: preferredError })
+        }
+
+        const cameras = await Html5Qrcode.getCameras()
+        if (cameras.length === 0) {
+          throw new Error(
+            'No available camera was found. Connect a webcam and try again.',
+            { cause: preferredError },
+          )
+        }
+
+        let fallbackError = preferredError
+        let started = false
+        for (const camera of cameras) {
+          try {
+            scanner.clear()
+            await scanner.start(camera.id, scanConfig, onScanSuccess, () => {})
+            started = true
+            break
+          } catch (error) {
+            fallbackError = error
+            if (isCameraPermissionDenied(error)) {
+              throw new Error(cameraPermissionError, { cause: error })
+            }
+          }
+        }
+
+        if (!started) throw fallbackError
+      }
+
       cameraActiveRef.current = true
       setCameraActive(true)
     } catch (error) {
@@ -324,7 +366,10 @@ function DriverDashboard({ user, onLogout }) {
       } catch (clearError) {
         console.error('Could not clear the QR scanner after a start failure:', clearError.message)
       }
-      toast.error(error.message || 'Could not start the camera. Check camera permissions and try again.')
+      const message = isCameraPermissionDenied(error)
+        ? cameraPermissionError
+        : error.message || 'Could not start the camera. Check that a camera is connected and try again.'
+      toast.error(message)
     } finally {
       setCameraStarting(false)
     }
@@ -333,10 +378,6 @@ function DriverDashboard({ user, onLogout }) {
   async function recordBoarding(event) {
     event.preventDefault()
     if (!selectedTrip) return
-    if (boardingMode === 'qr') {
-      await recordQrBoarding(qrToken)
-      return
-    }
 
     setBoardingBusy(true)
     try {
@@ -550,34 +591,17 @@ function DriverDashboard({ user, onLogout }) {
             <div className="camera-scan-view" id="driver-qr-reader" />
             {!canOperate && <p className="field-hint">Start an active trip before opening the camera.</p>}
           </details>
-          <div className="segmented-control" role="tablist" aria-label="Boarding method">
-            <button className={boardingMode === 'qr' ? 'active' : ''} onClick={() => setBoardingMode('qr')} role="tab" type="button">Scan / paste QR</button>
-            <button className={boardingMode === 'manual' ? 'active' : ''} onClick={() => setBoardingMode('manual')} role="tab" type="button">Manual entry</button>
-          </div>
           <form className="tool-form" onSubmit={recordBoarding}>
-            {boardingMode === 'qr' ? (
+            <div className="field-row">
               <label className="field">
-                <span>Student boarding token</span>
-                <textarea
-                  onChange={(event) => setQrToken(event.target.value)}
-                  placeholder="Paste the token from the student’s QR code"
-                  required
-                  rows="3"
-                  value={qrToken}
-                />
+                <span>Student ID</span>
+                <input min="1" onChange={(event) => setStudentId(event.target.value)} placeholder="e.g. 104" required type="number" value={studentId} />
               </label>
-            ) : (
-              <div className="field-row">
-                <label className="field">
-                  <span>Student ID</span>
-                  <input min="1" onChange={(event) => setStudentId(event.target.value)} placeholder="e.g. 104" required type="number" value={studentId} />
-                </label>
-                <label className="field">
-                  <span>Stop ID</span>
-                  <input min="1" onChange={(event) => setStopId(event.target.value)} placeholder="e.g. 2" required type="number" value={stopId} />
-                </label>
-              </div>
-            )}
+              <label className="field">
+                <span>Stop ID</span>
+                <input min="1" onChange={(event) => setStopId(event.target.value)} placeholder="e.g. 2" required type="number" value={stopId} />
+              </label>
+            </div>
             <button className="button button--primary button--wide" disabled={!canOperate || boardingBusy} type="submit">
               {boardingBusy ? 'Recording…' : 'Confirm boarding'}
             </button>
