@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Html5Qrcode } from 'html5-qrcode'
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode'
 import { toast } from 'react-toastify'
 import api, { API_AUTH_FAILURE_EVENT, getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
@@ -30,12 +30,12 @@ function DriverDashboard({ user, onLogout }) {
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraStarting, setCameraStarting] = useState(false)
   const [cameraError, setCameraError] = useState('')
+  const [scanFeedback, setScanFeedback] = useState(null)
   const [simulatingStop, setSimulatingStop] = useState(false)
   const [delayMinutes, setDelayMinutes] = useState('')
   const [delayReason, setDelayReason] = useState('')
   const [delayBusy, setDelayBusy] = useState(false)
   const qrScannerRef = useRef(null)
-  const cameraActiveRef = useRef(false)
   const scanSubmittingRef = useRef(false)
 
   const refreshTrips = useCallback(async () => {
@@ -79,13 +79,18 @@ function DriverDashboard({ user, onLogout }) {
     const scanner = qrScannerRef.current
     if (!scanner) return
     qrScannerRef.current = null
-    const stop = cameraActiveRef.current ? scanner.stop() : Promise.resolve()
-    cameraActiveRef.current = false
-    void stop
-      .then(() => scanner.clear())
-      .catch((error) => {
-        console.error('Could not stop the QR scanner during cleanup:', error.message)
-      })
+    void (async () => {
+      try {
+        if (scanner && scanner.isScanning) await scanner.stop()
+      } catch (error) {
+        console.error('Could not stop the QR scanner during cleanup:', error?.message || error)
+      }
+      try {
+        scanner.clear()
+      } catch (error) {
+        console.error('Could not clear the QR scanner during cleanup:', error?.message || error)
+      }
+    })()
   }, [])
 
   const selectedTrip = trips.find((trip) => String(trip.id) === String(selectedTripId))
@@ -252,18 +257,16 @@ function DriverDashboard({ user, onLogout }) {
     const scanner = qrScannerRef.current
     if (!scanner) {
       setCameraActive(false)
-      cameraActiveRef.current = false
       return
     }
 
     qrScannerRef.current = null
     try {
-      if (cameraActiveRef.current) await scanner.stop()
+      if (scanner && scanner.isScanning) await scanner.stop()
     } catch (error) {
-      console.error('Could not stop the QR camera:', error.message)
+      console.error('Could not stop the QR camera:', error?.message || error)
       toast.error('Could not stop the camera cleanly. You may need to close the browser camera prompt.')
     } finally {
-      cameraActiveRef.current = false
       setCameraActive(false)
       try {
         scanner.clear()
@@ -274,13 +277,23 @@ function DriverDashboard({ user, onLogout }) {
   }
 
   async function recordQrBoarding(token, fromCamera = false) {
-    if (!selectedTrip || !token.trim()) return
+    if (!selectedTrip || !token.trim()) {
+      if (fromCamera) scanSubmittingRef.current = false
+      return
+    }
     setBoardingBusy(true)
     try {
       const { data } = await api.post(
         '/api/driver/verify-boarding',
         { qrToken: token.trim(), tripId: selectedTrip.id },
       )
+      if (fromCamera) {
+        const studentName = data.student?.name || 'Student'
+        const status = data.alreadyBoarded
+          ? 'was already boarded on this trip.'
+          : 'was successfully boarded on this trip.'
+        setScanFeedback({ type: 'success', message: `${studentName} ${status}` })
+      }
       if (data.alreadyBoarded) {
         toast.info(`${data.student?.name || 'This student'} is already boarded on this trip.`)
       } else {
@@ -288,10 +301,16 @@ function DriverDashboard({ user, onLogout }) {
       }
       await refreshBoardingLogs(selectedTrip.id)
     } catch (error) {
-      if (error.response?.status === 409) {
+      const message = error.response?.data?.error
+        || error.response?.data?.message
+        || getErrorMessage(error, 'Could not record boarding.')
+      if (fromCamera) {
+        setScanFeedback({ type: 'error', message })
+      }
+      if (error.response?.status === 409 && !fromCamera) {
         toast.error('This student is already boarded on this trip.')
       } else {
-        toast.error(getErrorMessage(error, 'Could not record boarding.'))
+        toast.error(message)
       }
     } finally {
       setBoardingBusy(false)
@@ -310,8 +329,11 @@ function DriverDashboard({ user, onLogout }) {
 
     setCameraStarting(true)
     setCameraError('')
+    setScanFeedback(null)
     await stopCamera()
-    const scanner = new Html5Qrcode('driver-qr-reader')
+    const scanner = new Html5Qrcode('driver-qr-reader', {
+      formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+    })
     qrScannerRef.current = scanner
     const scanConfig = {
       fps: 10,
@@ -323,6 +345,7 @@ function DriverDashboard({ user, onLogout }) {
     const onScanSuccess = (decodedText) => {
       if (scanSubmittingRef.current) return
       scanSubmittingRef.current = true
+      console.log('Scanned QR:', decodedText)
       void recordQrBoarding(decodedText, true)
     }
     const enableInlineVideoPlayback = () => {
@@ -378,14 +401,18 @@ function DriverDashboard({ user, onLogout }) {
         if (!started) throw fallbackError
       }
 
-      cameraActiveRef.current = true
       setCameraActive(true)
     } catch (error) {
       qrScannerRef.current = null
       try {
+        if (scanner && scanner.isScanning) await scanner.stop()
+      } catch (stopError) {
+        console.error('Could not stop the QR scanner after a start failure:', stopError?.message || stopError)
+      }
+      try {
         scanner.clear()
       } catch (clearError) {
-        console.error('Could not clear the QR scanner after a start failure:', clearError.message)
+        console.error('Could not clear the QR scanner after a start failure:', clearError?.message || clearError)
       }
       const message = isCameraPermissionDenied(error)
         ? cameraPermissionError
@@ -611,6 +638,14 @@ function DriverDashboard({ user, onLogout }) {
               </button>
             </div>
             {cameraError && <p className="field-hint" role="alert">{cameraError}</p>}
+            {scanFeedback && (
+              <div
+                className={`form-alert form-alert--${scanFeedback.type}`}
+                role={scanFeedback.type === 'error' ? 'alert' : 'status'}
+              >
+                {scanFeedback.message}
+              </div>
+            )}
             <div
               className="camera-scan-view"
               id="driver-qr-reader"
