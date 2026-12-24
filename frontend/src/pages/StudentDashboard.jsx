@@ -220,17 +220,6 @@ function StudentDashboard({ user, onLogout }) {
     return () => window.clearInterval(intervalId)
   }, [qrExpiresAt])
 
-  async function copyQrToken() {
-    if (!qrToken) return
-    try {
-      await navigator.clipboard.writeText(qrToken)
-      toast.success('Boarding token copied.')
-    } catch (error) {
-      console.error('Could not copy the boarding token:', error.message)
-      toast.error('Could not copy the token. Select and copy the text instead.')
-    }
-  }
-
   const stops = tracking?.stops || []
   const location = tracking?.live_location
   const busPosition = location
@@ -429,14 +418,7 @@ function StudentDashboard({ user, onLogout }) {
             <button className="button button--outline" disabled={qrBusy} onClick={refreshQr} type="button">
               <span aria-hidden="true">↻</span> {qrBusy ? 'Refreshing…' : 'Refresh QR'}
             </button>
-            <button className="button button--quiet" disabled={!qrToken} onClick={copyQrToken} type="button">
-              Copy token
-            </button>
           </div>
-          <label className="field qr-token-field">
-            <span>Copyable token</span>
-            <textarea aria-label="Copyable boarding token" readOnly rows="2" value={qrToken} />
-          </label>
           {boardingTime && (
             <div className="boarding-confirmation">
               <span className="check-mark">✓</span>

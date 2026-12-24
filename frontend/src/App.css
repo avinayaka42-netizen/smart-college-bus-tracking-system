@@ -1139,16 +1139,6 @@
   flex: 1;
 }
 
-.qr-token-field {
-  margin-top: 13px;
-}
-
-.qr-token-field textarea {
-  min-height: 57px;
-  overflow-wrap: anywhere;
-  font-size: 8px;
-}
-
 .boarding-confirmation {
   margin-top: 13px;
   display: flex;
