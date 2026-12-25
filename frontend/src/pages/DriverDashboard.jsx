@@ -4,6 +4,11 @@ import { toast } from 'react-toastify'
 import api, { API_AUTH_FAILURE_EVENT, getErrorMessage } from '../api'
 import DashboardLayout from '../components/DashboardLayout'
 import InstallAppButton from '../components/InstallAppButton'
+import {
+  isFirebasePushConfigured,
+  listenForForegroundMessages,
+  requestFirebasePushToken,
+} from '../firebase'
 
 const demoPosition = { latitude: 15.147, longitude: 76.9239 }
 const cameraPermissionError =
@@ -35,6 +40,8 @@ function DriverDashboard({ user, onLogout }) {
   const [delayMinutes, setDelayMinutes] = useState('')
   const [delayReason, setDelayReason] = useState('')
   const [delayBusy, setDelayBusy] = useState(false)
+  const [alertsBusy, setAlertsBusy] = useState(false)
+  const [alertsEnabled, setAlertsEnabled] = useState(false)
   const qrScannerRef = useRef(null)
   const scanSubmittingRef = useRef(false)
 
@@ -58,6 +65,25 @@ function DriverDashboard({ user, onLogout }) {
     }
   }, [])
 
+  async function enablePushAlerts() {
+    if (!isFirebasePushConfigured) {
+      toast.info('Push alerts are not configured for this deployment.')
+      return
+    }
+
+    setAlertsBusy(true)
+    try {
+      const token = await requestFirebasePushToken()
+      await api.post('/api/notifications/token', { token })
+      setAlertsEnabled(true)
+      toast.success('Push alerts enabled on this device.')
+    } catch (error) {
+      toast.error(getErrorMessage(error, error.message || 'Could not enable push alerts.'))
+    } finally {
+      setAlertsBusy(false)
+    }
+  }
+
   useEffect(() => {
     let timerId
     let intervalId
@@ -74,6 +100,29 @@ function DriverDashboard({ user, onLogout }) {
       stopPolling()
     }
   }, [refreshTrips])
+
+  useEffect(() => {
+    let active = true
+    let unsubscribe = () => {}
+
+    listenForForegroundMessages((payload) => {
+      const title = payload.notification?.title || 'Smart Bus update'
+      const body = payload.notification?.body
+      toast.info(body ? `${title}: ${body}` : title)
+    })
+      .then((stopListening) => {
+        if (active) unsubscribe = stopListening
+        else stopListening()
+      })
+      .catch((error) => {
+        if (active) console.error('Could not listen for Firebase messages:', error.message)
+      })
+
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
 
   useEffect(() => () => {
     const scanner = qrScannerRef.current
@@ -285,7 +334,11 @@ function DriverDashboard({ user, onLogout }) {
     try {
       const { data } = await api.post(
         '/api/driver/verify-boarding',
-        { qrToken: token.trim(), tripId: selectedTrip.id },
+        {
+          qrToken: token.trim(),
+          tripId: selectedTrip.id,
+          ...(stopId ? { stopId: Number(stopId) } : {}),
+        },
       )
       if (fromCamera) {
         const studentName = data.student?.name || 'Student'
@@ -457,6 +510,21 @@ function DriverDashboard({ user, onLogout }) {
     }
   }
 
+  async function deboardStudent(studentId) {
+    if (!selectedTrip) return
+
+    setBoardingBusy(true)
+    try {
+      await api.post(`/api/driver/trips/${selectedTrip.id}/deboard`, { studentId })
+      toast.success('Student deboarded. Alerts were sent to the student and driver.')
+      await refreshBoardingLogs(selectedTrip.id)
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not record deboarding.'))
+    } finally {
+      setBoardingBusy(false)
+    }
+  }
+
   async function submitDelay(event) {
     event.preventDefault()
     if (!selectedTrip) return
@@ -483,7 +551,19 @@ function DriverDashboard({ user, onLogout }) {
     <DashboardLayout
       user={user}
       onLogout={onLogout}
-      headerAction={<InstallAppButton />}
+      headerAction={(
+        <div className="student-header-actions">
+          <InstallAppButton />
+          <button
+            className="button button--outline button--small"
+            disabled={alertsBusy || alertsEnabled}
+            onClick={enablePushAlerts}
+            type="button"
+          >
+            {alertsBusy ? 'Enabling…' : alertsEnabled ? 'Alerts Enabled' : 'Enable Alerts'}
+          </button>
+        </div>
+      )}
     >
       <section className="welcome-row">
         <div>
@@ -693,7 +773,21 @@ function DriverDashboard({ user, onLogout }) {
                       <strong>{boarding.student_name}</strong>
                       <small>{boarding.student_identifier}</small>
                     </span>
-                    <time>{new Date(boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
+                    <time>
+                      {boarding.deboarded_at
+                        ? `Deboarded ${new Date(boarding.deboarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                        : new Date(boarding.boarded_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                    </time>
+                    {!boarding.deboarded_at && (
+                      <button
+                        className="button button--outline button--small"
+                        disabled={!canOperate || boardingBusy}
+                        onClick={() => void deboardStudent(boarding.student_id)}
+                        type="button"
+                      >
+                        Deboard
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>

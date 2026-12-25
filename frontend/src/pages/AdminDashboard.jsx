@@ -34,6 +34,7 @@ function AdminDashboard({ user, onLogout }) {
   })
   const [tripForm, setTripForm] = useState({ bus_id: '', route_id: '', driver_id: '' })
   const [announcementForm, setAnnouncementForm] = useState({ title: '', message: '', route_id: '' })
+  const [broadcastForm, setBroadcastForm] = useState({ title: '', message: '', targetRole: 'all' })
   const [busyAction, setBusyAction] = useState('')
 
   const loadRegisteredUsers = useCallback(async () => {
@@ -247,6 +248,34 @@ function AdminDashboard({ user, onLogout }) {
     }
   }
 
+  async function sendBroadcast(event) {
+    event.preventDefault()
+    setBusyAction('broadcast')
+    try {
+      const { data } = await api.post('/api/admin/notifications/broadcast', broadcastForm)
+      setBroadcastForm({ title: '', message: '', targetRole: 'all' })
+      const savedMessage = data.notificationSaved
+        ? 'Announcement saved'
+        : 'Notification request processed'
+
+      if (data.push.status === 'sent') {
+        toast.success(`Notification sent to ${data.push.successCount} device(s).`)
+      } else if (data.push.status === 'partial') {
+        toast.info(`${savedMessage}; push reached ${data.push.successCount} of ${data.push.tokenCount} devices.`)
+      } else if (data.push.status === 'failed') {
+        toast.error(`${savedMessage}, but Firebase could not deliver the push notification.`)
+      } else if (data.push.status === 'disabled') {
+        toast.info(`${savedMessage}, but push notifications are not configured on the server.`)
+      } else if (data.push.status === 'no_tokens') {
+        toast.info(`${savedMessage}, but no recipients have enabled push alerts.`)
+      }
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not send this notification.'))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
   const drivers = approvedUsers.filter((item) => item.role === 'driver')
   const registeredStudents = registeredUsers.filter((item) => item.role?.toLowerCase() === 'student')
   const registeredDrivers = registeredUsers.filter((item) => item.role?.toLowerCase() === 'driver')
@@ -427,6 +456,17 @@ function AdminDashboard({ user, onLogout }) {
             <label className="field"><span>Message</span><textarea maxLength="60000" onChange={(event) => setAnnouncementForm({ ...announcementForm, message: event.target.value })} placeholder="Share an important update with your riders…" required rows="4" value={announcementForm.message} /></label>
             <label className="field"><span>Audience</span><select onChange={(event) => setAnnouncementForm({ ...announcementForm, route_id: event.target.value })} value={announcementForm.route_id}><option value="">All routes</option>{routes.map((route) => <option key={route.id} value={route.id}>{route.route_name}</option>)}</select></label>
             <button className="button button--primary button--wide" disabled={busyAction === 'announcement'} type="submit">{busyAction === 'announcement' ? 'Sending…' : 'Send announcement'}</button>
+          </form>
+        </article>
+
+        <article className="panel admin-section announcement-panel">
+          <div className="panel-heading"><div><span className="eyebrow">PUSH NOTIFICATIONS</span><h2>Send Announcement</h2></div><span className="tool-icon tool-icon--orange">✳</span></div>
+          <p className="panel-intro">Send a push alert to all users, students, or drivers.</p>
+          <form className="admin-form" onSubmit={sendBroadcast}>
+            <label className="field"><span>Title</span><input maxLength="200" onChange={(event) => setBroadcastForm({ ...broadcastForm, title: event.target.value })} placeholder="Campus transport update" required value={broadcastForm.title} /></label>
+            <label className="field"><span>Message</span><textarea maxLength="4000" onChange={(event) => setBroadcastForm({ ...broadcastForm, message: event.target.value })} placeholder="Share an important update with your audience…" required rows="4" value={broadcastForm.message} /></label>
+            <label className="field"><span>Target audience</span><select onChange={(event) => setBroadcastForm({ ...broadcastForm, targetRole: event.target.value })} value={broadcastForm.targetRole}><option value="all">All users</option><option value="students">Students only</option><option value="drivers">Drivers only</option></select></label>
+            <button className="button button--primary button--wide" disabled={busyAction === 'broadcast'} type="submit">{busyAction === 'broadcast' ? 'Sending…' : 'Send Notification'}</button>
           </form>
         </article>
 
