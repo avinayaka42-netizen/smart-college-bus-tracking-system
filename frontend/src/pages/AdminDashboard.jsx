@@ -10,6 +10,7 @@ const emptyRoute = { route_name: '', depot_name: '', campus_name: '' }
 function AdminDashboard({ user, onLogout }) {
   const [pendingUsers, setPendingUsers] = useState([])
   const [approvedUsers, setApprovedUsers] = useState([])
+  const [registeredUsers, setRegisteredUsers] = useState([])
   const [buses, setBuses] = useState([])
   const [routes, setRoutes] = useState([])
   const [trips, setTrips] = useState([])
@@ -19,6 +20,7 @@ function AdminDashboard({ user, onLogout }) {
   const [stops, setStops] = useState([])
   const [selectedRouteId, setSelectedRouteId] = useState('')
   const [loading, setLoading] = useState(true)
+  const [currentTime, setCurrentTime] = useState(() => new Date())
   const [busForm, setBusForm] = useState(emptyBus)
   const [routeForm, setRouteForm] = useState(emptyRoute)
   const [stopForm, setStopForm] = useState({
@@ -34,15 +36,17 @@ function AdminDashboard({ user, onLogout }) {
 
   const loadAdminData = useCallback(async () => {
     try {
-      const [pending, approved, busData, routeData, tripData] = await Promise.all([
+      const [pending, approved, registered, busData, routeData, tripData] = await Promise.all([
         api.get('/api/admin/users?status=pending'),
         api.get('/api/admin/users?status=approved'),
+        api.get('/api/admin/users?scope=registered'),
         api.get('/api/admin/buses'),
         api.get('/api/admin/routes'),
         api.get('/api/admin/trips'),
       ])
       setPendingUsers(pending.data.users || [])
       setApprovedUsers(approved.data.users || [])
+      setRegisteredUsers(registered.data.users || [])
       setBuses(busData.data.buses || [])
       setRoutes(routeData.data.routes || [])
       setTrips(tripData.data.trips || [])
@@ -95,6 +99,11 @@ function AdminDashboard({ user, onLogout }) {
     const timerId = window.setTimeout(() => loadAdminData(), 0)
     return () => window.clearTimeout(timerId)
   }, [loadAdminData])
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => setCurrentTime(new Date()), 60 * 1000)
+    return () => window.clearInterval(intervalId)
+  }, [])
 
   useEffect(() => {
     if (!selectedRouteId) return undefined
@@ -220,6 +229,13 @@ function AdminDashboard({ user, onLogout }) {
   }
 
   const drivers = approvedUsers.filter((item) => item.role === 'driver')
+  const registeredStudents = registeredUsers.filter((item) => item.role === 'student')
+  const registeredDrivers = registeredUsers.filter((item) => item.role === 'driver')
+  const greeting = currentTime.getHours() < 12
+    ? 'Good morning'
+    : currentTime.getHours() < 17
+      ? 'Good afternoon'
+      : 'Good evening'
 
   return (
     <DashboardLayout
@@ -230,7 +246,7 @@ function AdminDashboard({ user, onLogout }) {
       <section className="welcome-row">
         <div>
           <span className="eyebrow">FLEET OVERVIEW</span>
-          <h1>Good morning, {user.name?.split(' ')[0] || 'admin'}.</h1>
+          <h1>{greeting}, Admin.</h1>
           <p>Keep routes, drivers, and campus riders moving together.</p>
         </div>
         <button className="button button--outline" onClick={loadAdminData} type="button">↻ Refresh workspace</button>
@@ -241,6 +257,43 @@ function AdminDashboard({ user, onLogout }) {
         <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--green">▣</span><div><span className="summary-label">FLEET</span><strong>{buses.length}</strong><small>Registered buses</small></div></article>
         <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--blue">⌖</span><div><span className="summary-label">ROUTES</span><strong>{routes.length}</strong><small>Campus journeys</small></div></article>
         <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--purple">↗</span><div><span className="summary-label">TRIPS</span><strong>{trips.length}</strong><small>Scheduled & active</small></div></article>
+        <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--blue">♙</span><div><span className="summary-label">TOTAL REGISTERED STUDENTS</span><strong>{registeredStudents.length}</strong><small>Student accounts</small></div></article>
+        <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--purple">♟</span><div><span className="summary-label">TOTAL REGISTERED DRIVERS</span><strong>{registeredDrivers.length}</strong><small>Driver accounts</small></div></article>
+      </section>
+
+      <section className="admin-management-grid registered-users-grid">
+        {[
+          { title: 'Registered Students Details', users: registeredStudents },
+          { title: 'Registered Drivers Details', users: registeredDrivers },
+        ].map(({ title, users }) => (
+          <article className="panel admin-section" key={title}>
+            <div className="panel-heading">
+              <div><span className="eyebrow">REGISTERED ACCOUNTS</span><h2>{title}</h2></div>
+              <span className="management-count">{users.length}</span>
+            </div>
+            {loading ? (
+              <div className="loading-row"><span className="spinner" /> Loading registered users…</div>
+            ) : users.length === 0 ? (
+              <div className="empty-state empty-state--compact"><p>No registered {title.includes('Students') ? 'students' : 'drivers'} yet.</p></div>
+            ) : (
+              <div className="responsive-table-wrap">
+                <table className="data-table">
+                  <thead><tr><th>ID</th><th>Name</th><th>Email / Identifier</th><th>Registered Date</th></tr></thead>
+                  <tbody>
+                    {users.map((registeredUser) => (
+                      <tr key={registeredUser.id}>
+                        <td>{registeredUser.id}</td>
+                        <td>{registeredUser.name}</td>
+                        <td>{registeredUser.email}</td>
+                        <td>{registeredUser.created_at ? new Date(registeredUser.created_at).toLocaleDateString() : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </article>
+        ))}
       </section>
 
       <section className="panel admin-section approvals-section">

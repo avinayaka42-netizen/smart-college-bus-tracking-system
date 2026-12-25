@@ -394,6 +394,25 @@ app.get(
   verifyJwt,
   requireRole("admin"),
   async (req, res, next) => {
+    const scope = req.query.scope;
+    if (scope !== undefined && scope !== "registered") {
+      return res.status(400).json({ error: "Invalid user scope filter" });
+    }
+
+    if (scope === "registered") {
+      try {
+        const [users] = await pool.execute(
+          `SELECT id, name, email, role, created_at
+           FROM users
+           WHERE role IN ('student', 'driver')
+           ORDER BY id ASC`,
+        );
+        return res.json({ users });
+      } catch (error) {
+        return next(error);
+      }
+    }
+
     const status = req.query.status ?? "pending";
     if (typeof status !== "string" || !allowedStatuses.has(status)) {
       return res.status(400).json({ error: "Invalid user status filter" });
