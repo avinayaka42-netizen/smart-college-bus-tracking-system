@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS boarding_logs (
     student_id INT UNSIGNED NOT NULL,
     verified_by INT UNSIGNED NOT NULL,
     boarded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deboarded_at DATETIME NULL,
     stop_id INT UNSIGNED NULL,
     method ENUM('QR', 'manual') NOT NULL DEFAULT 'QR',
     PRIMARY KEY (id),

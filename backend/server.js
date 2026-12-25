@@ -14,6 +14,7 @@ import {
 import { requireRole, verifyJwt } from "./middleware/auth.js";
 import {
   sendRoutePush,
+  sendRoleBroadcast,
   sendUserPush,
   subscribeTokenToRoute,
 } from "./push.js";
@@ -22,6 +23,7 @@ const app = express();
 const port = Number(process.env.PORT) || 3000;
 const allowedRoles = new Set(["student", "driver"]);
 const allowedStatuses = new Set(["pending", "approved", "rejected"]);
+const allowedBroadcastRoles = new Set(["all", "students", "drivers"]);
 const ROAD_ROUTE_CACHE_TTL_MS = 20_000;
 const ROAD_ROUTE_CACHE_LIMIT = 1_000;
 const ROAD_ROUTE_GRID_METERS = 50;
@@ -53,6 +55,67 @@ async function attemptPush(label, send) {
   } catch (error) {
     console.error(`Firebase push delivery failed (${label}):`, error.message);
   }
+}
+
+function createPassengerEventAlerts({
+  event,
+  studentName,
+  tripId,
+  stopName,
+  occurredAt,
+}) {
+  const eventDate = occurredAt instanceof Date ? occurredAt : new Date(occurredAt);
+  const eventTime = Number.isNaN(eventDate.getTime())
+    ? String(occurredAt)
+    : eventDate.toISOString();
+  const isBoarding = event === "boarded";
+  const verb = isBoarding ? "boarded" : "deboarded";
+  const studentTitle = isBoarding ? "Boarding Confirmed" : "Deboarding Confirmed";
+  const driverTitle = `Student ${isBoarding ? "Boarded" : "Deboarded"}: ${studentName}`;
+  const location = isBoarding ? ` at ${stopName || "an unspecified stop"}` : "";
+
+  return {
+    student: {
+      title: studentTitle,
+      message: `You ${verb} trip #${tripId}${location} at ${eventTime}.`,
+      type: isBoarding ? "boarding_confirmed" : "deboarding_confirmed",
+    },
+    driver: {
+      title: driverTitle,
+      message: `${studentName} ${verb} trip #${tripId}${location} at ${eventTime}.`,
+      type: isBoarding ? "student_boarded" : "student_deboarded",
+    },
+  };
+}
+
+async function savePassengerEventNotifications(connection, studentId, driverId, alerts) {
+  for (const [userId, alert] of [
+    [studentId, alerts.student],
+    [driverId, alerts.driver],
+  ]) {
+    await connection.execute(
+      `INSERT INTO notifications (user_id, title, message, type)
+       VALUES (?, ?, ?, ?)`,
+      [userId, alert.title, alert.message, alert.type],
+    );
+  }
+}
+
+async function sendPassengerEventPushes(pool, studentId, driverId, tripId, alerts) {
+  await Promise.all([
+    attemptPush(`passenger event for student ${studentId}`, () =>
+      sendUserPush(pool, studentId, alerts.student.title, alerts.student.message, {
+        tripId,
+        type: alerts.student.type,
+      }),
+    ),
+    attemptPush(`passenger event for driver ${driverId}`, () =>
+      sendUserPush(pool, driverId, alerts.driver.title, alerts.driver.message, {
+        tripId,
+        type: alerts.driver.type,
+      }),
+    ),
+  ]);
 }
 
 function snapCoordinateToGrid(latitude, longitude) {
@@ -1487,11 +1550,15 @@ app.post(
   verifyJwt,
   requireRole("driver"),
   async (req, res, next) => {
-    const { qrToken, tripId } = req.body ?? {};
+    const { qrToken, tripId, stopId: requestedStopId } = req.body ?? {};
+    const stopId = requestedStopId === undefined || requestedStopId === null || requestedStopId === ""
+      ? null
+      : Number(requestedStopId);
     if (
       typeof qrToken !== "string" ||
       qrToken.length > 4096 ||
-      !isPositiveInteger(Number(tripId))
+      !isPositiveInteger(Number(tripId)) ||
+      (stopId !== null && !isPositiveInteger(stopId))
     ) {
       return res.status(400).json({ error: "A valid qrToken and tripId are required" });
     }
@@ -1517,7 +1584,7 @@ app.post(
     try {
       await connection.beginTransaction();
       const [trips] = await connection.execute(
-        `SELECT id, driver_id, status
+        `SELECT id, driver_id, route_id, status
          FROM trips WHERE id = ? FOR UPDATE`,
         [numericTripId],
       );
@@ -1533,6 +1600,19 @@ app.post(
       if (trip.status !== "active") {
         await connection.rollback();
         return res.status(409).json({ error: "Trip must be active to verify boarding" });
+      }
+
+      let stopName = null;
+      if (stopId !== null) {
+        const [stops] = await connection.execute(
+          "SELECT stop_name FROM route_stops WHERE id = ? AND route_id = ?",
+          [stopId, trip.route_id],
+        );
+        if (stops.length === 0) {
+          await connection.rollback();
+          return res.status(400).json({ error: "Stop does not belong to this trip route" });
+        }
+        stopName = stops[0].stop_name;
       }
 
       const [students] = await connection.execute(
@@ -1563,29 +1643,26 @@ app.post(
       }
 
       const [inserted] = await connection.execute(
-        `INSERT INTO boarding_logs (trip_id, student_id, verified_by, boarded_at, method)
-         VALUES (?, ?, ?, NOW(), 'QR')`,
-        [numericTripId, studentId, req.user.id],
+        `INSERT INTO boarding_logs
+           (trip_id, student_id, verified_by, stop_id, boarded_at, method)
+         VALUES (?, ?, ?, ?, NOW(), 'QR')`,
+        [numericTripId, studentId, req.user.id, stopId],
       );
       const [boardingRows] = await connection.execute(
-        `SELECT id, boarded_at FROM boarding_logs WHERE id = ?`,
+        `SELECT id, trip_id, student_id, stop_id, boarded_at, method
+         FROM boarding_logs WHERE id = ?`,
         [inserted.insertId],
       );
-      await connection.execute(
-        `INSERT INTO notifications (user_id, title, message, type)
-         VALUES (?, 'Boarding confirmed', ?, 'boarding_confirmed')`,
-        [studentId, `Your boarding on trip ${numericTripId} has been verified.`],
-      );
+      const alerts = createPassengerEventAlerts({
+        event: "boarded",
+        studentName: student.name,
+        tripId: numericTripId,
+        stopName,
+        occurredAt: boardingRows[0].boarded_at,
+      });
+      await savePassengerEventNotifications(connection, studentId, req.user.id, alerts);
       await connection.commit();
-      await attemptPush("boarding confirmation", () =>
-        sendUserPush(
-          pool,
-          studentId,
-          "Boarding confirmed",
-          `Your boarding on trip ${numericTripId} has been verified.`,
-          { tripId: numericTripId, type: "boarding_confirmed" },
-        ),
-      );
+      await sendPassengerEventPushes(pool, studentId, req.user.id, numericTripId, alerts);
       return res.status(201).json({
         alreadyBoarded: false,
         student: { id: student.id, identifier: student.email, name: student.name },
@@ -1646,7 +1723,7 @@ app.get(
       const [students] = await pool.execute(
         `SELECT bl.id, bl.trip_id, bl.student_id, u.name AS student_name,
                 u.email AS student_identifier, bl.verified_by,
-                bl.boarded_at, bl.method, bl.stop_id
+                bl.boarded_at, bl.method, bl.stop_id, bl.deboarded_at
          FROM boarding_logs bl
          JOIN users u ON u.id = bl.student_id
          WHERE bl.trip_id = ?
@@ -1655,7 +1732,7 @@ app.get(
       );
       return res.json({
         tripId,
-        totalBoarded: students.length,
+        totalBoarded: students.filter((student) => !student.deboarded_at).length,
         students,
       });
     } catch (error) {
@@ -1686,6 +1763,12 @@ app.post(
     let method;
     let qrRouteId = null;
     if (hasQrToken) {
+      stopId = body.stopId === undefined || body.stopId === null || body.stopId === ""
+        ? null
+        : Number(body.stopId);
+      if (stopId !== null && !isPositiveInteger(stopId)) {
+        return res.status(400).json({ error: "Invalid stop id" });
+      }
       if (typeof body.qrToken !== "string" || !body.qrToken.trim()) {
         return res.status(400).json({ error: "A valid qrToken is required" });
       }
@@ -1750,7 +1833,7 @@ app.post(
       }
 
       const [students] = await connection.execute(
-        `SELECT id, route_id FROM users
+        `SELECT id, name, route_id FROM users
          WHERE id = ? AND role = 'student' AND status = 'approved'`,
         [studentId],
       );
@@ -1760,15 +1843,17 @@ app.post(
         return res.status(400).json({ error: "Approved student on this route not found" });
       }
 
+      let stopName = null;
       if (stopId !== null) {
         const [stops] = await connection.execute(
-          "SELECT id FROM route_stops WHERE id = ? AND route_id = ?",
+          "SELECT id, stop_name FROM route_stops WHERE id = ? AND route_id = ?",
           [stopId, trip.route_id],
         );
         if (stops.length === 0) {
           await connection.rollback();
           return res.status(400).json({ error: "Stop does not belong to this trip route" });
         }
+        stopName = stops[0].stop_name;
       }
 
       const [existingBoardings] = await connection.execute(
@@ -1786,35 +1871,105 @@ app.post(
          VALUES (?, ?, ?, ?, NOW(), ?)`,
         [tripId, studentId, req.user.id, stopId, method],
       );
-      await connection.execute(
-        `INSERT INTO notifications (user_id, title, message, type)
-         VALUES (?, 'Boarding confirmed', ?, 'boarding_confirmed')`,
-        [
-          studentId,
-          `Your boarding on bus ${trip.bus_number} has been recorded.`,
-        ],
-      );
       const [boardingLogs] = await connection.execute(
-        `SELECT id, trip_id, student_id, stop_id, boarded_at, method
+        `SELECT id, trip_id, student_id, stop_id, boarded_at, method, deboarded_at
          FROM boarding_logs WHERE id = ?`,
         [result.insertId],
       );
+      const alerts = createPassengerEventAlerts({
+        event: "boarded",
+        studentName: student.name,
+        tripId,
+        stopName,
+        occurredAt: boardingLogs[0].boarded_at,
+      });
+      await savePassengerEventNotifications(connection, studentId, req.user.id, alerts);
       await connection.commit();
-      await attemptPush("boarding confirmation", () =>
-        sendUserPush(
-          pool,
-          studentId,
-          "Boarding confirmed",
-          `Your boarding on bus ${trip.bus_number} has been recorded.`,
-          { tripId, method, type: "boarding_confirmed" },
-        ),
-      );
+      await sendPassengerEventPushes(pool, studentId, req.user.id, tripId, alerts);
       return res.status(201).json({ boarding: boardingLogs[0] });
     } catch (error) {
       await connection.rollback();
       if (error.code === "ER_DUP_ENTRY") {
         return res.status(409).json({ error: "Student is already boarded on this trip" });
       }
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);
+
+app.post(
+  "/api/driver/trips/:tripId/deboard",
+  verifyJwt,
+  requireRole("driver"),
+  async (req, res, next) => {
+    const tripId = Number(req.params.tripId);
+    const studentId = Number(req.body?.studentId);
+    if (!isPositiveInteger(tripId) || !isPositiveInteger(studentId)) {
+      return res.status(400).json({ error: "Valid tripId and studentId are required" });
+    }
+
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [trips] = await connection.execute(
+        `SELECT id, driver_id, status
+         FROM trips
+         WHERE id = ? AND driver_id = ?
+         FOR UPDATE`,
+        [tripId, req.user.id],
+      );
+      const trip = trips[0];
+      if (!trip) {
+        await connection.rollback();
+        return res.status(404).json({ error: "Trip not found" });
+      }
+      if (trip.status !== "active") {
+        await connection.rollback();
+        return res.status(409).json({ error: "Trip must be active to record deboarding" });
+      }
+
+      const [boardings] = await connection.execute(
+        `SELECT bl.id, bl.deboarded_at, u.name AS student_name
+         FROM boarding_logs bl
+         JOIN users u ON u.id = bl.student_id
+         WHERE bl.trip_id = ? AND bl.student_id = ?
+         FOR UPDATE`,
+        [tripId, studentId],
+      );
+      const boarding = boardings[0];
+      if (!boarding) {
+        await connection.rollback();
+        return res.status(404).json({ error: "Student is not boarded on this trip" });
+      }
+      if (boarding.deboarded_at) {
+        await connection.rollback();
+        return res.status(409).json({ error: "Student is already deboarded from this trip" });
+      }
+
+      await connection.execute(
+        "UPDATE boarding_logs SET deboarded_at = NOW() WHERE id = ?",
+        [boarding.id],
+      );
+      const [updatedBoardings] = await connection.execute(
+        `SELECT id, trip_id, student_id, boarded_at, deboarded_at
+         FROM boarding_logs
+         WHERE id = ?`,
+        [boarding.id],
+      );
+      const alerts = createPassengerEventAlerts({
+        event: "deboarded",
+        studentName: boarding.student_name,
+        tripId,
+        occurredAt: updatedBoardings[0].deboarded_at,
+      });
+      await savePassengerEventNotifications(connection, studentId, req.user.id, alerts);
+      await connection.commit();
+      await sendPassengerEventPushes(pool, studentId, req.user.id, tripId, alerts);
+      return res.status(201).json({ boarding: updatedBoardings[0] });
+    } catch (error) {
+      await connection.rollback();
       return next(error);
     } finally {
       connection.release();
@@ -1955,6 +2110,73 @@ app.post("/api/notifications/token", verifyJwt, async (req, res, next) => {
 });
 
 app.post(
+  "/api/admin/notifications/broadcast",
+  verifyJwt,
+  requireRole("admin"),
+  async (req, res, next) => {
+    const { title, message, targetRole } = req.body ?? {};
+    const normalizedTitle = typeof title === "string" ? title.trim() : "";
+    const normalizedMessage = typeof message === "string" ? message.trim() : "";
+    if (
+      !normalizedTitle ||
+      normalizedTitle.length > 200 ||
+      !normalizedMessage ||
+      normalizedMessage.length > 4000 ||
+      !allowedBroadcastRoles.has(targetRole)
+    ) {
+      return res.status(400).json({ error: "Invalid notification broadcast details" });
+    }
+
+    try {
+      const recipientRole = targetRole === "students"
+        ? "student"
+        : targetRole === "drivers"
+          ? "driver"
+          : null;
+      const recipientFilter = recipientRole ? "WHERE LOWER(role) = ?" : "";
+      const notificationParams = recipientRole
+        ? [normalizedTitle, normalizedMessage, recipientRole]
+        : [normalizedTitle, normalizedMessage];
+      let notificationCount = 0;
+      let notificationSaved = false;
+
+      try {
+        const [result] = await pool.execute(
+          `INSERT INTO notifications (user_id, title, message, type)
+           SELECT id, ?, ?, 'announcement'
+           FROM users
+           ${recipientFilter}`,
+          notificationParams,
+        );
+        notificationCount = result.affectedRows;
+        notificationSaved = true;
+      } catch (error) {
+        if (error.code !== "ER_NO_SUCH_TABLE") throw error;
+        console.warn("Announcement history was not saved because notifications table is missing.");
+      }
+
+      const push = await sendRoleBroadcast(
+        pool,
+        targetRole,
+        normalizedTitle,
+        normalizedMessage,
+        { type: "announcement", targetRole },
+      );
+      return res.status(201).json({
+        title: normalizedTitle,
+        message: normalizedMessage,
+        targetRole,
+        notificationSaved,
+        notificationCount,
+        push,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+app.post(
   "/api/admin/notifications",
   verifyJwt,
   requireRole("admin"),
@@ -2047,6 +2269,14 @@ async function startServer() {
            ON DELETE CASCADE
        ) ENGINE=InnoDB`,
     );
+    const [deboardedAtColumns] = await pool.query(
+      "SHOW COLUMNS FROM boarding_logs LIKE 'deboarded_at'",
+    );
+    if (deboardedAtColumns.length === 0) {
+      await pool.execute(
+        "ALTER TABLE boarding_logs ADD COLUMN deboarded_at DATETIME NULL AFTER boarded_at",
+      );
+    }
     app.listen(port, () => {
       console.log(`Smart Bus API listening on port ${port}`);
     });

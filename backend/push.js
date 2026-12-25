@@ -93,3 +93,56 @@ export async function sendUserPush(pool, userId, title, body, data) {
   await sendToTokens(messaging, tokens, title, body, data);
   return true;
 }
+
+export async function sendRoleBroadcast(pool, targetRole, title, body, data) {
+  const messaging = await messagingPromise;
+  if (!messaging) {
+    return { status: "disabled", tokenCount: 0, successCount: 0, failureCount: 0 };
+  }
+
+  const role = targetRole === "students"
+    ? "student"
+    : targetRole === "drivers"
+      ? "driver"
+      : null;
+  if (targetRole !== "all" && role === null) {
+    throw new Error("Unsupported role for push broadcast");
+  }
+
+  const roleFilter = role ? "WHERE LOWER(u.role) = ?" : "";
+  const [rows] = await pool.execute(
+    `SELECT DISTINCT fcm.token
+     FROM fcm_tokens fcm
+     JOIN users u ON u.id = fcm.user_id
+     ${roleFilter}`,
+    role ? [role] : [],
+  );
+  const tokens = rows.map((row) => row.token);
+  if (tokens.length === 0) {
+    return { status: "no_tokens", tokenCount: 0, successCount: 0, failureCount: 0 };
+  }
+
+  let successCount = 0;
+  let failureCount = 0;
+  try {
+    for (let index = 0; index < tokens.length; index += 500) {
+      const response = await messaging.sendEachForMulticast({
+        tokens: tokens.slice(index, index + 500),
+        notification: { title, body },
+        data: normalizeData(data),
+      });
+      successCount += response.successCount;
+      failureCount += response.failureCount;
+    }
+  } catch (error) {
+    console.error("Firebase broadcast delivery failed:", error.message);
+    failureCount = tokens.length - successCount;
+  }
+
+  return {
+    status: failureCount === 0 ? "sent" : successCount > 0 ? "partial" : "failed",
+    tokenCount: tokens.length,
+    successCount,
+    failureCount,
+  };
+}
