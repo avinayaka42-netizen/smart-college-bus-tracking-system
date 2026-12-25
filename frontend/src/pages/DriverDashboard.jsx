@@ -86,9 +86,9 @@ function DriverDashboard({ user, onLogout }) {
         console.error('Could not stop the QR scanner during cleanup:', error?.message || error)
       }
       try {
-        scanner.clear()
-      } catch (error) {
-        console.error('Could not clear the QR scanner during cleanup:', error?.message || error)
+        await scanner.clear()
+      } catch {
+        // html5-qrcode can reject with undefined when the reader is already cleared.
       }
     })()
   }, [])
@@ -269,9 +269,9 @@ function DriverDashboard({ user, onLogout }) {
     } finally {
       setCameraActive(false)
       try {
-        scanner.clear()
-      } catch (error) {
-        console.error('Could not clear the QR scanner:', error.message)
+        await scanner.clear()
+      } catch {
+        // html5-qrcode can reject with undefined when the reader is already cleared.
       }
     }
   }
@@ -338,7 +338,7 @@ function DriverDashboard({ user, onLogout }) {
     const scanConfig = {
       fps: 10,
       qrbox: (width, height) => {
-        const size = Math.floor(Math.min(width, height) * 0.7)
+        const size = Math.max(180, Math.floor(Math.min(width, height) * 0.7))
         return { width: size, height: size }
       },
     }
@@ -354,6 +354,9 @@ function DriverDashboard({ user, onLogout }) {
       video.setAttribute('playsinline', '')
       video.setAttribute('muted', '')
       video.setAttribute('autoplay', '')
+      video.style.width = '100%'
+      video.style.height = 'auto'
+      video.style.objectFit = 'cover'
       video.playsInline = true
       video.muted = true
       video.autoplay = true
@@ -385,7 +388,12 @@ function DriverDashboard({ user, onLogout }) {
         let started = false
         for (const camera of cameras) {
           try {
-            scanner.clear()
+            if (scanner && scanner.isScanning) await scanner.stop()
+            try {
+              await scanner.clear()
+            } catch {
+              // html5-qrcode can reject with undefined when the reader is already cleared.
+            }
             await scanner.start(camera.id, scanConfig, onScanSuccess, () => {})
             enableInlineVideoPlayback()
             started = true
@@ -410,9 +418,9 @@ function DriverDashboard({ user, onLogout }) {
         console.error('Could not stop the QR scanner after a start failure:', stopError?.message || stopError)
       }
       try {
-        scanner.clear()
-      } catch (clearError) {
-        console.error('Could not clear the QR scanner after a start failure:', clearError?.message || clearError)
+        await scanner.clear()
+      } catch {
+        // html5-qrcode can reject with undefined when the reader is already cleared.
       }
       const message = isCameraPermissionDenied(error)
         ? cameraPermissionError
@@ -649,7 +657,7 @@ function DriverDashboard({ user, onLogout }) {
             <div
               className="camera-scan-view"
               id="driver-qr-reader"
-              style={{ width: '100%', minHeight: '300px' }}
+              style={{ display: 'block', visibility: 'visible', width: '100%', minWidth: '280px', minHeight: '300px' }}
             />
             {!canOperate && <p className="field-hint">Start an active trip before opening the camera.</p>}
           </details>
