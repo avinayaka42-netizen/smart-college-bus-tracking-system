@@ -4,7 +4,7 @@ const pool = mysql.createPool({
   host: process.env.DB_HOST || "localhost",
   user: process.env.DB_USER || "root",
   password: process.env.DB_PASSWORD || "",
-  database: process.env.DB_NAME || "smart_bus_db",
+  database: process.env.DB_NAME || process.env.MYSQLDATABASE || "smart_bus_db",
   allowPublicKeyRetrieval: true,
   waitForConnections: true,
   connectionLimit: 10,

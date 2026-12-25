@@ -2027,6 +2027,11 @@ app.use((error, _req, res, _next) => {
 
 async function startServer() {
   try {
+    const [databaseRows] = await pool.execute(
+      "SELECT DATABASE() AS database_name",
+    );
+    console.log(`Connected to MySQL database: ${databaseRows[0]?.database_name}`);
+
     await pool.execute(
       `CREATE TABLE IF NOT EXISTS fcm_tokens (
          id INT NOT NULL AUTO_INCREMENT,
@@ -2046,7 +2051,7 @@ async function startServer() {
       console.log(`Smart Bus API listening on port ${port}`);
     });
   } catch (error) {
-    console.error("Could not ensure the fcm_tokens table exists:", error.message);
+    console.error("Could not initialize the database:", error.message);
     process.exitCode = 1;
   }
 }
