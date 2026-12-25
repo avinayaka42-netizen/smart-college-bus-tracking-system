@@ -20,6 +20,8 @@ function AdminDashboard({ user, onLogout }) {
   const [stops, setStops] = useState([])
   const [selectedRouteId, setSelectedRouteId] = useState('')
   const [loading, setLoading] = useState(true)
+  const [registeredUsersLoading, setRegisteredUsersLoading] = useState(true)
+  const [registeredUsersError, setRegisteredUsersError] = useState('')
   const [currentTime, setCurrentTime] = useState(() => new Date())
   const [busForm, setBusForm] = useState(emptyBus)
   const [routeForm, setRouteForm] = useState(emptyRoute)
@@ -34,19 +36,36 @@ function AdminDashboard({ user, onLogout }) {
   const [announcementForm, setAnnouncementForm] = useState({ title: '', message: '', route_id: '' })
   const [busyAction, setBusyAction] = useState('')
 
-  const loadAdminData = useCallback(async () => {
+  const loadRegisteredUsers = useCallback(async () => {
+    setRegisteredUsersLoading(true)
+    setRegisteredUsersError('')
     try {
-      const [pending, approved, registered, busData, routeData, tripData] = await Promise.all([
+      const { data } = await api.get('/api/admin/users?scope=registered')
+      const users = Array.isArray(data) ? data : data?.users
+      if (!Array.isArray(users)) {
+        throw new Error('The registered users response had an unexpected format.')
+      }
+      setRegisteredUsers(users)
+    } catch (error) {
+      setRegisteredUsers([])
+      setRegisteredUsersError(getErrorMessage(error, 'Could not load registered users.'))
+    } finally {
+      setRegisteredUsersLoading(false)
+    }
+  }, [])
+
+  const loadAdminData = useCallback(async () => {
+    void loadRegisteredUsers()
+    try {
+      const [pending, approved, busData, routeData, tripData] = await Promise.all([
         api.get('/api/admin/users?status=pending'),
         api.get('/api/admin/users?status=approved'),
-        api.get('/api/admin/users?scope=registered'),
         api.get('/api/admin/buses'),
         api.get('/api/admin/routes'),
         api.get('/api/admin/trips'),
       ])
       setPendingUsers(pending.data.users || [])
       setApprovedUsers(approved.data.users || [])
-      setRegisteredUsers(registered.data.users || [])
       setBuses(busData.data.buses || [])
       setRoutes(routeData.data.routes || [])
       setTrips(tripData.data.trips || [])
@@ -67,7 +86,7 @@ function AdminDashboard({ user, onLogout }) {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [loadRegisteredUsers])
 
   const loadTripBoardings = useCallback(async (tripId = boardingTripId) => {
     if (!tripId) {
@@ -229,8 +248,8 @@ function AdminDashboard({ user, onLogout }) {
   }
 
   const drivers = approvedUsers.filter((item) => item.role === 'driver')
-  const registeredStudents = registeredUsers.filter((item) => item.role === 'student')
-  const registeredDrivers = registeredUsers.filter((item) => item.role === 'driver')
+  const registeredStudents = registeredUsers.filter((item) => item.role?.toLowerCase() === 'student')
+  const registeredDrivers = registeredUsers.filter((item) => item.role?.toLowerCase() === 'driver')
   const greeting = currentTime.getHours() < 12
     ? 'Good morning'
     : currentTime.getHours() < 17
@@ -257,8 +276,8 @@ function AdminDashboard({ user, onLogout }) {
         <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--green">▣</span><div><span className="summary-label">FLEET</span><strong>{buses.length}</strong><small>Registered buses</small></div></article>
         <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--blue">⌖</span><div><span className="summary-label">ROUTES</span><strong>{routes.length}</strong><small>Campus journeys</small></div></article>
         <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--purple">↗</span><div><span className="summary-label">TRIPS</span><strong>{trips.length}</strong><small>Scheduled & active</small></div></article>
-        <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--blue">♙</span><div><span className="summary-label">TOTAL REGISTERED STUDENTS</span><strong>{registeredStudents.length}</strong><small>Student accounts</small></div></article>
-        <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--purple">♟</span><div><span className="summary-label">TOTAL REGISTERED DRIVERS</span><strong>{registeredDrivers.length}</strong><small>Driver accounts</small></div></article>
+        <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--blue">♙</span><div><span className="summary-label">TOTAL REGISTERED STUDENTS</span><strong>{registeredUsersLoading || registeredUsersError ? '—' : registeredStudents.length}</strong><small>Student accounts</small></div></article>
+        <article className="admin-stat-card"><span className="admin-stat-symbol admin-stat-symbol--purple">♟</span><div><span className="summary-label">TOTAL REGISTERED DRIVERS</span><strong>{registeredUsersLoading || registeredUsersError ? '—' : registeredDrivers.length}</strong><small>Driver accounts</small></div></article>
       </section>
 
       <section className="admin-management-grid registered-users-grid">
@@ -271,7 +290,9 @@ function AdminDashboard({ user, onLogout }) {
               <div><span className="eyebrow">REGISTERED ACCOUNTS</span><h2>{title}</h2></div>
               <span className="management-count">{users.length}</span>
             </div>
-            {loading ? (
+            {registeredUsersError ? (
+              <div className="field-hint" role="alert">{registeredUsersError}</div>
+            ) : registeredUsersLoading ? (
               <div className="loading-row"><span className="spinner" /> Loading registered users…</div>
             ) : users.length === 0 ? (
               <div className="empty-state empty-state--compact"><p>No registered {title.includes('Students') ? 'students' : 'drivers'} yet.</p></div>

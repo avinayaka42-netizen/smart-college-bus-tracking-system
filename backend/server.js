@@ -401,10 +401,16 @@ app.get(
 
     if (scope === "registered") {
       try {
+        const [dateColumns] = await pool.query(
+          "SHOW COLUMNS FROM users LIKE 'created_at'",
+        );
+        const createdAtColumn = dateColumns.length
+          ? "created_at"
+          : "NULL AS created_at";
         const [users] = await pool.execute(
-          `SELECT id, name, email, role, created_at
+          `SELECT id, name, email, role, ${createdAtColumn}
            FROM users
-           WHERE role IN ('student', 'driver')
+           WHERE LOWER(role) IN ('student', 'driver')
            ORDER BY id ASC`,
         );
         return res.json({ users });
