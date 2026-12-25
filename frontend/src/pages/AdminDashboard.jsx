@@ -299,14 +299,18 @@ function AdminDashboard({ user, onLogout }) {
             ) : (
               <div className="responsive-table-wrap">
                 <table className="data-table">
-                  <thead><tr><th>ID</th><th>Name</th><th>Email / Identifier</th><th>Registered Date</th></tr></thead>
+                  <thead><tr><th>ID</th><th>Name</th><th>Email / Identifier</th><th>Registered Date / Status</th></tr></thead>
                   <tbody>
                     {users.map((registeredUser) => (
                       <tr key={registeredUser.id}>
                         <td>{registeredUser.id}</td>
                         <td>{registeredUser.name}</td>
                         <td>{registeredUser.email}</td>
-                        <td>{registeredUser.created_at ? new Date(registeredUser.created_at).toLocaleDateString() : '—'}</td>
+                        <td>{registeredUser.created_at
+                          ? new Date(registeredUser.created_at).toLocaleDateString()
+                          : registeredUser.status
+                            ? `${registeredUser.status.charAt(0).toUpperCase()}${registeredUser.status.slice(1)}`
+                            : '—'}</td>
                       </tr>
                     ))}
                   </tbody>
